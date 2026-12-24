@@ -9,6 +9,7 @@ import mediapipe as mp
 import numpy as np
 
 from drawing import DrawingEngine
+from magic import MagicEngine
 
 
 # ==========================================
@@ -22,6 +23,35 @@ PINCH_MIN_PIXELS = 12
 FIST_CONFIRM_FRAMES = 5
 CLEAR_FISTS_NEEDED = 2
 CLEAR_FIST_WINDOW = 2.5
+# Geometry mode: a double fist (same as clear) unlocks more fingertips.
+# The tracked fingertips are the geometry points of an open hand.
+GEOMETRY_FINGERS = [
+    (4, "THUMB"),
+    (8, "INDEX"),
+    (12, "MIDDLE"),
+    (16, "RING"),
+    (20, "PINKY"),
+]
+GEOMETRY_FINGER_COLORS = {
+    4: (0, 220, 255),
+    8: (90, 255, 120),
+    12: (255, 190, 60),
+    16: (255, 110, 210),
+    20: (70, 150, 255),
+}
+GEOMETRY_FLASH_TIME = 1.2
+# Geometry look: shape outline color per unlock level, smoothed fingertips.
+GEO_SHAPE_COLORS = [
+    (255, 220, 40),
+    (120, 255, 190),
+    (60, 200, 255),
+    (255, 120, 220),
+]
+GEO_SMOOTH_ALPHA = 0.55
+GEO_MIN_POLYGON_AREA = 300
+GEO_FLASH_Y = 200
+HUD_PANEL_COLOR = (20, 18, 28)
+HUD_PANEL_ALPHA = 0.62
 # A closed fist moved sideways undoes (left) or redoes (right).
 SWING_DISTANCE = 90        # pixels sideways
 SWING_TIME_WINDOW = 0.45   # ...within this many seconds
@@ -29,11 +59,29 @@ SWING_COOLDOWN = 0.5       # ignore all fist motion after a swing
 SWING_STILL_SPAN = 0.30    # window for the still-fist hold check
 SWING_STILL_RANGE = 22     # max sideways spread in that window = still fist
 FIST_GAP_GRACE = 0.15      # keep fist state across short detection gaps
+# MediaPipe hand model settings. Higher tracking confidence = fewer wrong hands.
+HAND_DETECTION_CONFIDENCE = 0.45
+HAND_PRESENCE_CONFIDENCE = 0.45
+HAND_TRACKING_CONFIDENCE = 0.55
 CAMERA_INDEX = 0
 
 FREE_DRAW = 0
 GEOMETRY = 1
+MAGIC = 2
 mode = FREE_DRAW
+
+# Magic mode: hold a hand sign to cast its spell.
+MAGIC_SIGNS = [
+    ("FIST", "FIREBALL", (0, 80, 255)),
+    ("PALM", "SHIELD", (110, 255, 170)),
+    ("PEACE", "LIGHTNING", (255, 240, 110)),
+    ("HORNS", "FROST", (255, 215, 90)),
+    ("PINCH", "ARCANE ORB", (255, 120, 235)),
+]
+MAGIC_SIGN_HOLD = 0.22       # seconds a sign must stay up to cast
+MAGIC_CAST_COOLDOWN = 0.30   # minimum time between two casts
+MAGIC_FLASH_TIME = 1.1
+MAGIC_RING_RADIUS = 34
 
 drawing = DrawingEngine(WIDTH, HEIGHT)
 
@@ -126,55 +174,129 @@ def pinch_position(hand, width, height):
     )
 
 
-def fingertip_positions(hand, width, height):
-    # Thumb tip and index tip are the two geometry vertices for an open hand.
-    return [
-        (int(hand[4].x * width), int(hand[4].y * height)),
-        (int(hand[8].x * width), int(hand[8].y * height)),
-    ]
+def tracked_finger_ids(level):
+    """Fingertips used as geometry points: thumb + index, plus unlocked ones."""
+    count = min(len(GEOMETRY_FINGERS), 2 + level)
+    return [index for index, _ in GEOMETRY_FINGERS[:count]]
 
 
 def index_tip_position(hand, width, height):
     return int(hand[8].x * width), int(hand[8].y * height)
 
 
-def is_index_pointing(hand):
-    """Index extended; middle, ring and pinky folded. Thumb may rest naturally."""
-    wrist = hand[0]
+# Finger chains: (name, MCP, PIP, DIP, TIP) landmark ids.
+FINGER_JOINTS = (
+    ("index", 5, 6, 7, 8),
+    ("middle", 9, 10, 11, 12),
+    ("ring", 13, 14, 15, 16),
+    ("pinky", 17, 18, 19, 20),
+)
 
-    def wrist_distance(index):
-        return normalized_distance(hand[index], wrist)
 
-    index_extended = wrist_distance(8) > wrist_distance(6) * 1.12
-    other_fingers_folded = all(
-        wrist_distance(tip) < wrist_distance(pip) * 1.10
-        for tip, pip in ((12, 10), (16, 14), (20, 18))
+def _point3(point):
+    return (point.x, point.y, getattr(point, "z", 0.0))
+
+
+def _distance3(a, b):
+    return math.sqrt(
+        (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
     )
-    return index_extended and other_fingers_folded
 
 
-def is_fist(hand):
-    # Retains the existing upright-hand fist gesture.
-    tips = (8, 12, 16, 20)
-    pips = (6, 10, 14, 18)
-    folded = sum(hand[tip].y > hand[pip].y for tip, pip in zip(tips, pips))
-    return folded == 4
+def finger_states(hand, world=None):
+    """Which fingers are extended. Uses 3D hand points when available.
+
+    World points come from MediaPipe in meters and do not change with the
+    camera angle. A tilted hand therefore reads the same as a hand that
+    faces the camera. Image points are the fallback.
+    """
+    if world is not None and len(world) == len(hand):
+        source = world
+    else:
+        source = hand
+    points = [_point3(point) for point in source]
+    wrist = points[0]
+    states = {}
+    for name, mcp, pip, dip, tip in FINGER_JOINTS:
+        reach_pip = _distance3(wrist, points[pip])
+        reach_tip = _distance3(wrist, points[tip])
+        states[name] = reach_tip > reach_pip * 1.08
+    # The thumb tip moves far from the pinky base when the thumb opens.
+    thumb_tip = _distance3(points[4], points[17])
+    thumb_ip = _distance3(points[3], points[17])
+    states["thumb"] = thumb_tip > thumb_ip * 1.05
+    return states
 
 
-def is_two_finger_slider_pose(hand):
+def fist_from_fingers(fingers):
+    return not (fingers["index"] or fingers["middle"]
+                or fingers["ring"] or fingers["pinky"])
+
+
+def index_pointing_from_fingers(fingers):
+    return (fingers["index"] and not fingers["middle"]
+            and not fingers["ring"] and not fingers["pinky"])
+
+
+def is_index_pointing(hand, world=None):
+    """Index extended; middle, ring and pinky folded. Thumb may rest naturally."""
+    return index_pointing_from_fingers(finger_states(hand, world))
+
+
+def is_fist(hand, world=None):
+    return fist_from_fingers(finger_states(hand, world))
+
+
+def is_two_finger_slider_pose(hand, world=None):
     """Index and middle extended together; ring and pinky folded."""
-    wrist = hand[0]
+    fingers = finger_states(hand, world)
+    if not (fingers["index"] and fingers["middle"]
+            and not fingers["ring"] and not fingers["pinky"]):
+        return False
+    return normalized_distance(hand[8], hand[12]) < 0.095
 
-    def wrist_distance(index):
-        return normalized_distance(hand[index], wrist)
 
-    index_extended = wrist_distance(8) > wrist_distance(6) * 1.08
-    middle_extended = wrist_distance(12) > wrist_distance(10) * 1.06
-    ring_folded = wrist_distance(16) < wrist_distance(14) * 1.12
-    pinky_folded = wrist_distance(20) < wrist_distance(18) * 1.12
-    fingertips_together = normalized_distance(hand[8], hand[12]) < 0.095
-    return (index_extended and middle_extended and ring_folded
-            and pinky_folded and fingertips_together)
+def detect_magic_sign(fingers, pinching):
+    """Map finger states to a magic sign name, or None."""
+    index = fingers["index"]
+    middle = fingers["middle"]
+    ring = fingers["ring"]
+    pinky = fingers["pinky"]
+    # OK sign: thumb and index touch, other three fingers open.
+    if pinching and middle and ring and pinky:
+        return "PINCH"
+    if index and middle and ring and pinky:
+        return "PALM"
+    if index and middle and not ring and not pinky:
+        return "PEACE"
+    if index and not middle and not ring and pinky:
+        return "HORNS"
+    if not (index or middle or ring or pinky):
+        return "FIST"
+    return None
+
+
+def next_mode(current):
+    """Both fists cycle: Free Draw -> Geometry -> Magic -> Free Draw."""
+    if current == FREE_DRAW:
+        return GEOMETRY
+    if current == GEOMETRY:
+        return MAGIC
+    return FREE_DRAW
+
+
+def magic_sign_info(sign):
+    for name, spell, color in MAGIC_SIGNS:
+        if name == sign:
+            return spell, color
+    return "", (160, 165, 180)
+
+
+def palm_center(hand, width, height):
+    ids = (0, 5, 9, 13, 17)
+    x = sum(hand[i].x for i in ids) / len(ids)
+    y = sum(hand[i].y for i in ids) / len(ids)
+    return int(x * width), int(y * height)
 
 
 def two_finger_midpoint(hand, width, height):
@@ -193,9 +315,246 @@ def point_in_box(point, box):
 # ==========================================
 # DRAWING / GEOMETRY HELPERS
 # ==========================================
-def draw_vertex(frame, point, color=(0, 255, 255)):
-    cv2.circle(frame, point, 7, color, -1, cv2.LINE_AA)
-    cv2.circle(frame, point, 12, color, 1, cv2.LINE_AA)
+def draw_glow_point(frame, point, color, pulse=0.0):
+    """Bright fingertip marker with a soft pulsing ring."""
+    radius = 10 + int(3 * pulse)
+    cv2.circle(frame, point, radius + 7, color, 1, cv2.LINE_AA)
+    cv2.circle(frame, point, radius, color, 2, cv2.LINE_AA)
+    cv2.circle(frame, point, 4, (255, 255, 255), -1, cv2.LINE_AA)
+
+
+def put_label(frame, text, org, scale, color, thickness=1,
+              font=cv2.FONT_HERSHEY_SIMPLEX):
+    """Text with a dark shadow so it stays readable on bright video."""
+    cv2.putText(frame, text, (org[0] + 1, org[1] + 1), font, scale,
+                (10, 10, 14), thickness, cv2.LINE_AA)
+    cv2.putText(frame, text, org, font, scale, color, thickness, cv2.LINE_AA)
+
+
+def blend_panel(frame, p1, p2, color=HUD_PANEL_COLOR, alpha=HUD_PANEL_ALPHA):
+    """Dark glass panel: the video stays visible under it."""
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, p1[0]), max(0, p1[1])
+    x2, y2 = min(w, p2[0]), min(h, p2[1])
+    if x1 >= x2 or y1 >= y2:
+        return
+    roi = frame[y1:y2, x1:x2]
+    overlay = np.empty_like(roi)
+    overlay[:] = color
+    frame[y1:y2, x1:x2] = cv2.addWeighted(
+        overlay, alpha, roi, 1.0 - alpha, 0
+    )
+
+
+def draw_corner_marks(frame, p1, p2, color, length=9, thickness=2):
+    """Four bright corner marks for a tech-panel look."""
+    x1, y1 = p1
+    x2, y2 = p2
+    for cx, cy, dx, dy in ((x1, y1, 1, 1), (x2, y1, -1, 1),
+                           (x1, y2, 1, -1), (x2, y2, -1, -1)):
+        cv2.line(frame, (cx, cy), (cx + dx * length, cy), color,
+                 thickness, cv2.LINE_AA)
+        cv2.line(frame, (cx, cy), (cx, cy + dy * length), color,
+                 thickness, cv2.LINE_AA)
+
+
+class PointSmoother:
+    """Exponential smoothing for fingertip points to remove hand jitter."""
+
+    def __init__(self, alpha=GEO_SMOOTH_ALPHA):
+        self.alpha = alpha
+        self.points = {}
+
+    def clear(self):
+        self.points.clear()
+
+    def smooth(self, key, point):
+        old = self.points.get(key)
+        if old is None:
+            self.points[key] = (float(point[0]), float(point[1]))
+            return (int(point[0]), int(point[1]))
+        x = old[0] + (point[0] - old[0]) * self.alpha
+        y = old[1] + (point[1] - old[1]) * self.alpha
+        self.points[key] = (x, y)
+        return (int(round(x)), int(round(y)))
+
+
+def clean_polygon_points(points, min_gap=6):
+    """Drop points that sit almost on top of an earlier point."""
+    result = []
+    for point in points:
+        if all((point[0] - other[0]) ** 2 + (point[1] - other[1]) ** 2
+               >= min_gap * min_gap for other in result):
+            result.append(point)
+    return result
+
+
+def polygon_area(points):
+    area = 0.0
+    count = len(points)
+    for index in range(count):
+        x1, y1 = points[index]
+        x2, y2 = points[(index + 1) % count]
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+def draw_glow_line(frame, start, end, color, thickness=2):
+    """Bright line with a soft darker glow under it."""
+    glow = tuple(int(c * 0.35) for c in color)
+    cv2.line(frame, start, end, glow, thickness + 5, cv2.LINE_AA)
+    cv2.line(frame, start, end, color, thickness, cv2.LINE_AA)
+
+
+def draw_glowing_polygon(frame, points, color, pulse=0.0):
+    count = len(points)
+    for index in range(count):
+        draw_glow_line(frame, points[index], points[(index + 1) % count],
+                       color, 2)
+    for point in points:
+        draw_glow_point(frame, point, color, pulse)
+
+
+def draw_geometry_hud(frame, geometry_level, pending, now, flash_text, flash_until):
+    """Compact glass panel with fingertip chips. It hides very little video."""
+    tracked = tracked_finger_ids(geometry_level)
+    x1, y1, x2, y2 = 14, 12, 306, 76
+    blend_panel(frame, (x1, y1), (x2, y2))
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 110, 130), 1)
+    draw_corner_marks(frame, (x1, y1), (x2, y2), (0, 210, 240))
+
+    title = "GEOMETRY TRACKING"
+    put_label(frame, title, (x1 + 10, y1 + 19), 0.36, (0, 235, 255), 1)
+    title_w = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+
+    # Two pips show the double-fist progress. Both lit = level up.
+    pip_x = x1 + 18 + title_w
+    pip_y = y1 + 14
+    for pip in range(CLEAR_FISTS_NEEDED):
+        center = (pip_x + pip * 18, pip_y)
+        if pip < pending:
+            cv2.circle(frame, center, 5, (0, 150, 255), -1, cv2.LINE_AA)
+            cv2.circle(frame, center, 8, (0, 110, 200), 1, cv2.LINE_AA)
+        else:
+            cv2.circle(frame, center, 5, (95, 100, 120), 1, cv2.LINE_AA)
+
+    if geometry_level >= len(GEOMETRY_FINGERS) - 2:
+        hint, hint_color = "ALL FINGERS TRACKED", (100, 255, 140)
+    else:
+        next_name = GEOMETRY_FINGERS[geometry_level + 2][1]
+        if pending:
+            hint, hint_color = f"1 MORE FIST: {next_name}", (0, 160, 255)
+        else:
+            hint, hint_color = f"2 FISTS: ADD {next_name}", (220, 225, 235)
+    hint_w = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+    hint_x = max(x2 - 10 - hint_w, pip_x + 36)
+    put_label(frame, hint, (hint_x, y1 + 19), 0.36, hint_color, 1)
+
+    chip_w, chip_h, gap = 50, 24, 6
+    chip_x0 = x1 + 10
+    chip_y = y1 + 30
+    for position, (finger_index, name) in enumerate(GEOMETRY_FINGERS):
+        cx = chip_x0 + position * (chip_w + gap)
+        color = GEOMETRY_FINGER_COLORS[finger_index]
+        if finger_index in tracked:
+            glow = tuple(int(c * 0.4) for c in color)
+            cv2.rectangle(frame, (cx - 2, chip_y - 2),
+                          (cx + chip_w + 2, chip_y + chip_h + 2), glow, 1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (52, 48, 66), -1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          color, 2)
+            text_color = (248, 248, 248)
+        else:
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (30, 30, 40), -1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (75, 80, 100), 1)
+            text_color = (105, 110, 128)
+        name_w = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+        put_label(frame, name, (cx + (chip_w - name_w) // 2, chip_y + 17),
+                  0.36, text_color, 1)
+
+    if flash_text and now < flash_until:
+        draw_spell_flash(frame, flash_text, now, flash_until,
+                         GEOMETRY_FLASH_TIME, (40, 200, 255))
+
+
+def draw_spell_flash(frame, text, now, until, duration, color):
+    """Big centered text with two expanding rings, used for mode messages."""
+    progress = 1.0 - (until - now) / duration
+    remaining = 1.0 - progress
+    ring_color = _fade_color(color, remaining)
+    center = (frame.shape[1] // 2, GEO_FLASH_Y - 12)
+    for ring in range(2):
+        radius = int(24 + (progress + ring * 0.25) * 90)
+        cv2.circle(frame, center, radius, ring_color, 2, cv2.LINE_AA)
+    pulse = 1.0 if int(now * 10) % 2 == 0 else 0.8
+    text_color = _fade_color(color, pulse + 0.2)
+    text_w = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 0.9, 2)[0][0]
+    tx = (frame.shape[1] - text_w) // 2
+    cv2.putText(frame, text, (tx + 2, GEO_FLASH_Y + 2),
+                cv2.FONT_HERSHEY_DUPLEX, 0.9, (10, 10, 20), 5, cv2.LINE_AA)
+    cv2.putText(frame, text, (tx, GEO_FLASH_Y),
+                cv2.FONT_HERSHEY_DUPLEX, 0.9, text_color, 2, cv2.LINE_AA)
+
+
+def _fade_color(color, factor):
+    factor = max(0.0, min(1.0, factor))
+    return (int(color[0] * factor), int(color[1] * factor),
+            int(color[2] * factor))
+
+
+def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until):
+    """Compact glass panel with the five signs and cast progress."""
+    x1, y1, x2, y2 = 14, 12, 306, 76
+    blend_panel(frame, (x1, y1), (x2, y2))
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (120, 70, 140), 1)
+    draw_corner_marks(frame, (x1, y1), (x2, y2), (235, 120, 255))
+
+    title = "MAGIC SIGNS"
+    put_label(frame, title, (x1 + 10, y1 + 19), 0.36, (235, 160, 255), 1)
+    title_w = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+    if active_sign:
+        hint, hint_color = magic_sign_info(active_sign)
+    else:
+        hint, hint_color = "HOLD A SIGN TO CAST", (220, 225, 235)
+    hint_w = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+    hint_x = max(x2 - 10 - hint_w, x1 + 20 + title_w)
+    put_label(frame, hint, (hint_x, y1 + 19), 0.36, hint_color, 1)
+
+    chip_w, chip_h, gap = 50, 24, 6
+    chip_x0 = x1 + 10
+    chip_y = y1 + 30
+    for position, (sign, _, sign_color) in enumerate(MAGIC_SIGNS):
+        cx = chip_x0 + position * (chip_w + gap)
+        if sign == active_sign:
+            glow = tuple(int(c * 0.4) for c in sign_color)
+            cv2.rectangle(frame, (cx - 2, chip_y - 2),
+                          (cx + chip_w + 2, chip_y + chip_h + 2), glow, 1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (52, 48, 66), -1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          sign_color, 2)
+            bar_w = int((chip_w - 2) * max(0.0, min(1.0, charge)))
+            if bar_w > 0:
+                cv2.rectangle(frame, (cx + 1, chip_y + chip_h - 4),
+                              (cx + 1 + bar_w, chip_y + chip_h - 1),
+                              sign_color, -1)
+            text_color = (248, 248, 248)
+        else:
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (30, 30, 40), -1)
+            cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
+                          (75, 80, 100), 1)
+            text_color = (150, 155, 175)
+        name_w = cv2.getTextSize(sign, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
+        put_label(frame, sign, (cx + (chip_w - name_w) // 2, chip_y + 16),
+                  0.36, text_color, 1)
+
+    if flash_text and now < flash_until:
+        draw_spell_flash(frame, flash_text, now, flash_until,
+                         MAGIC_FLASH_TIME, (235, 120, 255))
 
 
 def sort_polygon_points(points):
@@ -247,17 +606,6 @@ def fill_hatched_polygon(frame, points):
     frame[y1:y2, x1:x2] = np.clip(result, 0, 255).astype(np.uint8)
 
 
-def draw_polygon(frame, points, color=(255, 220, 40), closed=False):
-    if len(points) < 2:
-        return
-    for index in range(len(points) - 1):
-        cv2.line(frame, points[index], points[index + 1], color, 2, cv2.LINE_AA)
-    if closed and len(points) > 2:
-        cv2.line(frame, points[-1], points[0], color, 2, cv2.LINE_AA)
-    for point in points:
-        draw_vertex(frame, point)
-
-
 def draw_hand_skeleton(frame, hand, color=(255, 180, 0), thickness=2):
     points = [
         (int(point.x * frame.shape[1]), int(point.y * frame.shape[0]))
@@ -270,6 +618,34 @@ def draw_hand_skeleton(frame, hand, color=(255, 180, 0), thickness=2):
         )
     for point in points:
         cv2.circle(frame, point, 3, (0, 255, 255), -1, cv2.LINE_AA)
+
+
+FINGER_CHAINS = (
+    ({0, 5, 9, 13, 17}, (85, 95, 60)),
+    ({1, 2, 3, 4}, (0, 150, 210)),
+    ({5, 6, 7, 8}, (70, 185, 110)),
+    ({9, 10, 11, 12}, (205, 145, 45)),
+    ({13, 14, 15, 16}, (185, 75, 165)),
+    ({17, 18, 19, 20}, (60, 115, 205)),
+)
+
+
+def draw_finger_skeleton(frame, hand):
+    """Thin skeleton with one color per finger."""
+    points = [
+        (int(point.x * frame.shape[1]), int(point.y * frame.shape[0]))
+        for point in hand
+    ]
+    for connection in mp.tasks.vision.HandLandmarksConnections.HAND_CONNECTIONS:
+        a, b = connection.start, connection.end
+        color = (120, 100, 40)
+        for members, chain_color in FINGER_CHAINS:
+            if a in members and b in members:
+                color = chain_color
+                break
+        cv2.line(frame, points[a], points[b], color, 1, cv2.LINE_AA)
+    for index in (4, 8, 12, 16, 20):
+        cv2.circle(frame, points[index], 2, (230, 230, 230), -1, cv2.LINE_AA)
 
 
 # ==========================================
@@ -305,9 +681,10 @@ def draw_toolbar(frame):
         fill = (35, 65, 48) if active else (35, 35, 48)
         cv2.rectangle(frame, (x1, y1), (x2, y2), fill, -1)
         cv2.rectangle(frame, (x1, y1), (x2, y2), border, 2)
+        cv2.line(frame, (x1 + 2, y1 + 1), (x2 - 2, y1 + 1),
+                 tuple(min(255, c + 55) for c in border), 1, cv2.LINE_AA)
         draw_toolbar_icon(frame, key, x1, y1, border)
-        cv2.putText(frame, label, (x1 + 31, y1 + 34), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.36, (245, 245, 245), 1, cv2.LINE_AA)
+        put_label(frame, label, (x1 + 31, y1 + 34), 0.36, (245, 245, 245), 1)
 
     x1, y1, x2, y2 = SLIDER_BOX
     cv2.rectangle(frame, (x1, y1), (x2, y2), (35, 35, 48), -1)
@@ -317,10 +694,12 @@ def draw_toolbar(frame):
     cv2.line(frame, (left, track_y), (right, track_y), (150, 150, 150), 4, cv2.LINE_AA)
     ratio = (drawing.base_width - MIN_BRUSH_SIZE) / (MAX_BRUSH_SIZE - MIN_BRUSH_SIZE)
     knob_x = int(left + ratio * (right - left))
+    cv2.line(frame, (left, track_y), (knob_x, track_y), (0, 200, 220), 4, cv2.LINE_AA)
+    cv2.circle(frame, (knob_x, track_y), 13, (0, 110, 150), 1, cv2.LINE_AA)
     cv2.circle(frame, (knob_x, track_y), 9, (0, 255, 220), -1, cv2.LINE_AA)
-    cv2.putText(frame, f"BRUSH SIZE: {drawing.base_width}px  |  INDEX + MIDDLE TOUCH, SLIDE",
-                (x1 + 12, y1 + 20), cv2.FONT_HERSHEY_SIMPLEX,
-                0.43, (245, 245, 245), 1, cv2.LINE_AA)
+    cv2.circle(frame, (knob_x, track_y), 3, (255, 255, 255), -1, cv2.LINE_AA)
+    put_label(frame, f"BRUSH SIZE: {drawing.base_width}px  |  INDEX + MIDDLE TOUCH, SLIDE",
+              (x1 + 12, y1 + 20), 0.43, (245, 245, 245), 1)
 
     # All color swatches. Point with the index finger to pick one.
     for index, (_, color) in enumerate(COLORS):
@@ -498,9 +877,9 @@ def main():
         base_options=BaseOptions(model_asset_path=str(MODEL_PATH)),
         running_mode=RunningMode.VIDEO,
         num_hands=2,
-        min_hand_detection_confidence=0.35,
-        min_hand_presence_confidence=0.35,
-        min_tracking_confidence=0.40,
+        min_hand_detection_confidence=HAND_DETECTION_CONFIDENCE,
+        min_hand_presence_confidence=HAND_PRESENCE_CONFIDENCE,
+        min_tracking_confidence=HAND_TRACKING_CONFIDENCE,
     )
 
     camera = open_camera()
@@ -512,9 +891,10 @@ def main():
     print("INDEX POINT: Select ERASE/COLOR. INDEX + MIDDLE touching: slide across top bar.")
     print("FREE DRAW: Make a fist twice to clear the canvas.")
     print("FREE DRAW: Swing a fist left to undo, right to redo.")
-    print("GEOMETRY: Two pinches = line; one pinch + one open hand = triangle;")
-    print("          both open hands = quadrilateral.")
-    print("BOTH FISTS: Switch modes | C: Clear | Q: Quit")
+    print("GEOMETRY: Two pinches = line; pinch + open hands = shaded shape.")
+    print("GEOMETRY: Make a fist twice to track the next finger (thumb + index first).")
+    print("MAGIC: Hold a sign to cast: fist=fire, palm=shield, peace=storm, horns=frost, pinch=orb.")
+    print("BOTH FISTS: Switch modes (Free Draw, Geometry, Magic) | C: Clear | Q: Quit")
 
     fist_frames = 0
     fist_was_active = False
@@ -523,6 +903,25 @@ def main():
     clear_fists_done = 0
     last_clear_fist_time = 0.0
     fist_tracker = FistTracker()
+    # Geometry mode: each confirmed double fist adds one more fingertip.
+    geometry_level = 0
+    geo_fist_frames = 0
+    geo_fist_active = False
+    geo_fists_done = 0
+    last_geo_fist_time = 0.0
+    geo_flash_text = ""
+    geo_flash_until = 0.0
+    smoother = PointSmoother()
+    # Magic mode signs and active spell effects.
+    magic_engine = MagicEngine()
+    magic_candidate = None
+    magic_candidate_since = 0.0
+    magic_latch = None
+    magic_last_cast = 0.0
+    magic_sign = None
+    magic_charge = 0.0
+    magic_flash_text = ""
+    magic_flash_until = 0.0
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -557,17 +956,23 @@ def main():
                 result = landmarker.detect_for_video(mp_image, timestamp_ms)
                 hands = result.hand_landmarks or []
 
+                worlds = result.hand_world_landmarks or []
                 hand_states = []
-                for hand in hands:
+                for hand_number, hand in enumerate(hands):
+                    world = (
+                        worlds[hand_number]
+                        if hand_number < len(worlds) else None
+                    )
+                    fingers = finger_states(hand, world)
                     hand_states.append({
                         "landmarks": hand,
+                        "fingers": fingers,
                         "pinching": is_pinching(hand, width, height),
-                        "fist": is_fist(hand),
-                        "index_pointing": is_index_pointing(hand),
+                        "fist": fist_from_fingers(fingers),
+                        "index_pointing": index_pointing_from_fingers(fingers),
                         "pinch_point": pinch_position(hand, width, height),
-                        "tips": fingertip_positions(hand, width, height),
                         "index_tip": index_tip_position(hand, width, height),
-                        "slider_pose": is_two_finger_slider_pose(hand),
+                        "slider_pose": is_two_finger_slider_pose(hand, world),
                         "slider_point": two_finger_midpoint(hand, width, height),
                     })
 
@@ -621,13 +1026,34 @@ def main():
                     fist_frames = 0
 
                 if fist_frames >= FIST_CONFIRM_FRAMES and not fist_was_active:
-                    mode = GEOMETRY if mode == FREE_DRAW else FREE_DRAW
+                    mode = next_mode(mode)
                     drawing.stop_drawing()
                     clear_frames = 0
                     clear_was_active = False
                     clear_fists_done = 0
+                    geometry_level = 0
+                    geo_fist_frames = 0
+                    geo_fist_active = False
+                    geo_fists_done = 0
+                    geo_flash_text = ""
+                    geo_flash_until = 0.0
+                    smoother.clear()
                     fist_tracker.reset()
-                    print("MODE:", "GEOMETRY" if mode == GEOMETRY else "FREE DRAW")
+                    magic_engine.reset()
+                    magic_candidate = None
+                    magic_candidate_since = 0.0
+                    magic_latch = None
+                    magic_last_cast = 0.0
+                    magic_sign = None
+                    magic_charge = 0.0
+                    magic_flash_text = ""
+                    magic_flash_until = 0.0
+                    mode_label = (
+                        "GEOMETRY" if mode == GEOMETRY
+                        else "MAGIC" if mode == MAGIC
+                        else "FREE DRAW"
+                    )
+                    print("MODE:", mode_label)
                     fist_was_active = True
                 if not both_fists:
                     fist_was_active = False
@@ -640,22 +1066,25 @@ def main():
                     and not toolbar_hand_present
                 )
                 now_fist = time.monotonic()
+                pulse = 0.5 + 0.5 * math.sin(now_fist * 6.0)
                 fist_x = None
-                if mode == FREE_DRAW and single_fist:
+                if single_fist:
                     fist_hand = next(h for h in hand_states if h["fist"])
                     # Middle finger base is a stable point on a closed fist.
                     fist_x = int(fist_hand["landmarks"][9].x * width)
 
                 fist_event = fist_tracker.update(fist_x, now_fist)
-                # Left swing = undo, right swing = redo. The tracker ignores all
-                # other fist motion for SWING_COOLDOWN seconds after a swing.
-                if fist_event == "undo":
-                    print("UNDO" if drawing.undo() else "UNDO: NOTHING TO UNDO")
-                elif fist_event == "redo":
-                    print("REDO" if drawing.redo() else "REDO: NOTHING TO REDO")
+                # Left swing = undo, right swing = redo (free draw only). The
+                # tracker ignores other fist motion for SWING_COOLDOWN seconds.
+                if mode == FREE_DRAW:
+                    if fist_event == "undo":
+                        print("UNDO" if drawing.undo() else "UNDO: NOTHING TO UNDO")
+                    elif fist_event == "redo":
+                        print("REDO" if drawing.redo() else "REDO: NOTHING TO REDO")
                 if fist_event in ("undo", "redo"):
-                    # A swinging fist is not a clear fist: drop any pending count.
+                    # A swinging fist is not a calm fist: drop any pending count.
                     clear_fists_done = 0
+                    geo_fists_done = 0
 
                 if mode == FREE_DRAW and fist_event == "hold":
                     clear_frames += 1
@@ -684,6 +1113,42 @@ def main():
                             "make one more fist to clear"
                         )
 
+                # ---------------- GEOMETRY FIST: ADD MORE FINGERS ----------------
+                if mode == GEOMETRY and fist_event == "hold":
+                    geo_fist_frames += 1
+                else:
+                    geo_fist_frames = 0
+                    geo_fist_active = False
+
+                if (
+                    mode == GEOMETRY
+                    and geo_fist_frames >= FIST_CONFIRM_FRAMES
+                    and not geo_fist_active
+                ):
+                    geo_fist_active = True
+                    # Same confirm rule as clear: two fists within the window.
+                    if now_fist - last_geo_fist_time > CLEAR_FIST_WINDOW:
+                        geo_fists_done = 0
+                    geo_fists_done += 1
+                    last_geo_fist_time = now_fist
+                    if geo_fists_done >= CLEAR_FISTS_NEEDED:
+                        geo_fists_done = 0
+                        max_level = len(GEOMETRY_FINGERS) - 2
+                        if geometry_level < max_level:
+                            geometry_level += 1
+                            added = GEOMETRY_FINGERS[geometry_level + 1][1]
+                            geo_flash_text = (
+                                "ALL FINGERS TRACKED!"
+                                if geometry_level == max_level
+                                else f"{added} FINGER TRACKED!"
+                            )
+                            print("GEOMETRY:", geo_flash_text)
+                        else:
+                            geo_flash_text = "ALL FINGERS ALREADY TRACKED"
+                        geo_flash_until = now_fist + GEOMETRY_FLASH_TIME
+                    else:
+                        print("GEOMETRY FIST 1/2: make one more fist")
+
                 # ---------------- FREE DRAW MODE ----------------
                 if mode == FREE_DRAW:
                     drawing_active = False
@@ -702,91 +1167,224 @@ def main():
                             a, b = active_pinches[0]["pinch_point"], active_pinches[1]["pinch_point"]
                             drawing.draw_line(a, b, thickness=thickness)
                             drawing_active = True
-                            cv2.circle(frame, a, 10, (0, 255, 0), 2, cv2.LINE_AA)
-                            cv2.circle(frame, b, 10, (0, 255, 0), 2, cv2.LINE_AA)
+                            draw_glow_point(frame, a, (80, 255, 120), pulse)
+                            draw_glow_point(frame, b, (80, 255, 120), pulse)
                         elif len(active_pinches) == 1:
                             position = active_pinches[0]["pinch_point"]
                             drawing.draw(position, thickness=thickness)
                             drawing_active = True
-                            cursor_color = (0, 80, 255) if drawing.eraser else (0, 255, 0)
-                            cv2.circle(frame, position, 12, cursor_color, 2, cv2.LINE_AA)
+                            cursor_color = (80, 80, 255) if drawing.eraser else (80, 255, 120)
+                            radius = 13 + int(2 * pulse)
+                            glow = tuple(int(c * 0.4) for c in cursor_color)
+                            cv2.circle(frame, position, radius + 5, glow, 1, cv2.LINE_AA)
+                            cv2.circle(frame, position, radius, cursor_color, 2, cv2.LINE_AA)
+                            cv2.circle(frame, position, 3, (255, 255, 255), -1, cv2.LINE_AA)
 
                     if not drawing_active:
                         drawing.stop_drawing()
                     frame = drawing.render(frame)
 
                 # ---------------- GEOMETRY MODE ----------------
-                else:
+                elif mode == GEOMETRY:
                     geometry_points = []
                     pinching_hands = []
+                    finger_ids = tracked_finger_ids(geometry_level)
+                    tracked_set = set(finger_ids)
+                    shape_color = GEO_SHAPE_COLORS[
+                        min(geometry_level, len(GEO_SHAPE_COLORS) - 1)
+                    ]
 
-                    for hand_data in hand_states:
+                    for hand_slot, hand_data in enumerate(hand_states):
                         hand = hand_data["landmarks"]
-                        draw_hand_skeleton(frame, hand, color=(120, 100, 40), thickness=1)
+                        draw_finger_skeleton(frame, hand)
                         if hand_data["fist"] or hand_data["index_pointing"]:
                             continue
                         if hand_data["pinching"]:
-                            pinching_hands.append(hand_data["pinch_point"])
+                            point = smoother.smooth(
+                                ("pinch", hand_slot), hand_data["pinch_point"]
+                            )
+                            pinching_hands.append(point)
+                            draw_glow_point(frame, point, shape_color, pulse)
                         else:
-                            geometry_points.extend(hand_data["tips"])
+                            for finger_index, _ in GEOMETRY_FINGERS:
+                                if finger_index not in tracked_set:
+                                    continue
+                                raw = (
+                                    int(hand[finger_index].x * width),
+                                    int(hand[finger_index].y * height),
+                                )
+                                point = smoother.smooth(
+                                    ("finger", hand_slot, finger_index), raw
+                                )
+                                geometry_points.append(point)
+                                draw_glow_point(
+                                    frame, point,
+                                    GEOMETRY_FINGER_COLORS[finger_index], pulse,
+                                )
 
                     if len(pinching_hands) == 2:
                         # Two pinched hands create a line between pinch points.
-                        draw_polygon(frame, pinching_hands, closed=False)
-                    elif len(pinching_hands) == 1 and len(geometry_points) == 2:
-                        # One pinched hand + one unpinched hand create a triangle.
-                        triangle = sort_polygon_points(geometry_points + [pinching_hands[0]])
-                        fill_hatched_polygon(frame, triangle)
-                        draw_polygon(frame, triangle, closed=True)
-                    elif len(pinching_hands) == 0 and len(geometry_points) == 4:
-                        # Both hands unpinched: four thumb/index vertices.
-                        quadrilateral = sort_polygon_points(geometry_points)
-                        fill_hatched_polygon(frame, quadrilateral)
-                        draw_polygon(frame, quadrilateral, closed=True)
+                        draw_glow_line(frame, pinching_hands[0],
+                                       pinching_hands[1], shape_color, 2)
                     else:
-                        for point in geometry_points:
-                            draw_vertex(frame, point)
+                        # Pinch points + tracked fingertips make a shaded shape.
+                        polygon = sort_polygon_points(clean_polygon_points(
+                            pinching_hands + geometry_points
+                        ))
+                        if (len(polygon) >= 3
+                                and polygon_area(polygon) >= GEO_MIN_POLYGON_AREA):
+                            fill_hatched_polygon(frame, polygon)
+                            draw_glowing_polygon(frame, polygon, shape_color, pulse)
+                        else:
+                            for point in geometry_points:
+                                draw_glow_point(frame, point, shape_color, pulse)
+
+                # ---------------- MAGIC MODE ----------------
+                else:
+                    magic_sign = None
+                    magic_origin = None
+                    for hand_slot, hand_data in enumerate(hand_states):
+                        hand = hand_data["landmarks"]
+                        draw_finger_skeleton(frame, hand)
+                        sign = detect_magic_sign(
+                            hand_data["fingers"], hand_data["pinching"]
+                        )
+                        if sign is None or magic_sign is not None:
+                            continue
+                        magic_sign = sign
+                        if sign == "PINCH":
+                            raw_origin = hand_data["pinch_point"]
+                        else:
+                            raw_origin = palm_center(hand, width, height)
+                        magic_origin = smoother.smooth(
+                            ("magic", hand_slot), raw_origin
+                        )
+
+                    # A sign must stay up for MAGIC_SIGN_HOLD seconds to cast.
+                    if magic_sign != magic_candidate:
+                        magic_candidate = magic_sign
+                        magic_candidate_since = now_fist
+                    if magic_sign is None or (
+                        magic_latch is not None and magic_latch != magic_sign
+                    ):
+                        magic_latch = None
+
+                    magic_charge = 0.0
+                    if magic_sign is not None and magic_origin is not None:
+                        charge = min(
+                            1.0,
+                            (now_fist - magic_candidate_since) / MAGIC_SIGN_HOLD,
+                        )
+                        magic_charge = charge
+                        spell, sign_color = magic_sign_info(magic_sign)
+                        if (charge >= 1.0 and magic_latch != magic_sign
+                                and now_fist - magic_last_cast
+                                >= MAGIC_CAST_COOLDOWN):
+                            magic_engine.cast(spell, magic_origin, now_fist)
+                            magic_latch = magic_sign
+                            magic_last_cast = now_fist
+                            magic_flash_text = spell
+                            magic_flash_until = now_fist + MAGIC_FLASH_TIME
+                            print("SPELL:", spell)
+                        charged = magic_latch == magic_sign
+                        ring = sign_color if charged else tuple(
+                            int(c * 0.35) for c in sign_color
+                        )
+                        cv2.circle(frame, magic_origin, MAGIC_RING_RADIUS,
+                                   ring, 1, cv2.LINE_AA)
+                        arc_ratio = 1.0 if charged else charge
+                        if arc_ratio > 0.0:
+                            cv2.ellipse(
+                                frame, magic_origin,
+                                (MAGIC_RING_RADIUS, MAGIC_RING_RADIUS), 0,
+                                -90, -90 + int(360 * arc_ratio), ring, 2,
+                                cv2.LINE_AA,
+                            )
+                    magic_engine.render(frame, now_fist)
 
                 # ---------------- INTERFACE ----------------
                 now = time.perf_counter()
                 fps = 1.0 / max(now - previous_time, 0.001)
                 previous_time = now
-                mode_name = "GEOMETRY MODE" if mode == GEOMETRY else "FREE DRAW MODE"
-                cv2.putText(frame, f"HANDSPELL | {mode_name}", (15, 134),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
-                cv2.putText(frame, f"FPS: {int(fps)}", (15, 160),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-                instruction = (
-                    "PINCH: DRAW/ERASE | FIST TWICE: CLEAR"
-                    if mode == FREE_DRAW else "PINCH: LINE | OPEN: SHAPE"
+                mode_title = (
+                    "GEOMETRY MODE" if mode == GEOMETRY
+                    else "MAGIC MODE" if mode == MAGIC
+                    else "FREE DRAW MODE"
                 )
-                cv2.putText(frame, instruction, (15, height - 55),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
-                second_line = (
-                    "FIST SWING LEFT: UNDO | RIGHT: REDO"
-                    if mode == FREE_DRAW else "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT"
-                )
-                cv2.putText(frame, second_line, (15, height - 35),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+                title = f"HANDSPELL | {mode_title}"
+                fps_text = f"FPS: {int(fps)}"
+                if mode != FREE_DRAW:
+                    # Top-right corner: the HUD panel owns the top-left.
+                    title_w = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)[0][0]
+                    put_label(frame, title, (width - 15 - title_w, 34), 0.65,
+                              (0, 255, 255), 2)
+                    fps_w = cv2.getTextSize(fps_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0][0]
+                    put_label(frame, fps_text, (width - 15 - fps_w, 60), 0.55,
+                              (0, 235, 255), 2)
+                else:
+                    put_label(frame, title, (15, 134), 0.65, (0, 255, 255), 2)
+                    put_label(frame, fps_text, (15, 160), 0.6, (0, 235, 255), 2)
                 if mode == FREE_DRAW:
-                    cv2.putText(frame, "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
-                                (15, height - 15), cv2.FONT_HERSHEY_SIMPLEX,
-                                0.45, (220, 220, 220), 1)
+                    instruction_lines = (
+                        "PINCH: DRAW/ERASE | FIST TWICE: CLEAR",
+                        "FIST SWING LEFT: UNDO | RIGHT: REDO",
+                        "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
+                    )
+                elif mode == GEOMETRY:
+                    instruction_lines = (
+                        "PINCH: LINE | OPEN: SHAPE",
+                        "FIST TWICE: ADD NEXT FINGER",
+                        "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
+                    )
+                else:
+                    instruction_lines = (
+                        "HOLD A SIGN TO CAST | BOTH FISTS: SWITCH",
+                        "FIST: FIREBALL | PALM: SHIELD | PEACE: LIGHTNING",
+                        "HORNS: FROST | PINCH: ORB | Q: QUIT",
+                    )
+                for line_index, line_text in enumerate(instruction_lines):
+                    put_label(frame, line_text,
+                              (15, height - 55 + line_index * 20), 0.45,
+                              (228, 232, 238), 1)
 
                 if (
                     mode == FREE_DRAW
                     and clear_fists_done == 1
                     and now_fist - last_clear_fist_time < CLEAR_FIST_WINDOW
                 ):
-                    cv2.putText(frame, "MAKE ONE MORE FIST TO CLEAR", (15, 188),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 140, 255), 2)
+                    put_label(frame, "MAKE ONE MORE FIST TO CLEAR", (15, 188),
+                              0.6, (0, 140, 255), 2)
 
                 if mode == FREE_DRAW:
                     draw_toolbar(frame)
+                elif mode == GEOMETRY:
+                    pending = (
+                        geo_fists_done
+                        if now_fist - last_geo_fist_time < CLEAR_FIST_WINDOW
+                        else 0
+                    )
+                    flash = (
+                        geo_flash_text
+                        if geo_flash_text and now_fist < geo_flash_until
+                        else ""
+                    )
+                    draw_geometry_hud(frame, geometry_level, pending, now_fist,
+                                      flash, geo_flash_until)
+                else:
+                    flash = (
+                        magic_flash_text
+                        if magic_flash_text and now_fist < magic_flash_until
+                        else ""
+                    )
+                    draw_magic_hud(frame, magic_sign, magic_charge, now_fist,
+                                   flash, magic_flash_until)
                 for hand_data in hand_states:
                     if hand_data["index_pointing"]:
-                        cv2.circle(frame, hand_data["index_tip"], 9,
-                                   (255, 255, 255), 2, cv2.LINE_AA)
+                        cv2.circle(frame, hand_data["index_tip"],
+                                   9 + int(2 * pulse), (255, 255, 255), 2,
+                                   cv2.LINE_AA)
+                        cv2.circle(frame, hand_data["index_tip"], 3,
+                                   (255, 255, 255), -1, cv2.LINE_AA)
 
                 cv2.imshow("HANDSPELL", frame)
                 key = cv2.waitKey(1) & 0xFF

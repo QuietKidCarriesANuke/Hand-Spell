@@ -1,4 +1,5 @@
 import math
+import threading
 import time
 from pathlib import Path
 
@@ -13,8 +14,13 @@ from drawing import DrawingEngine
 # HANDSPELL CONFIGURATION
 # ==========================================
 WIDTH, HEIGHT = 640, 480
-PINCH_THRESHOLD = 35
+# Pinch = gap between thumb and index tips, compared to the hand size.
+# A fixed pixel limit is wrong when the hand is far from the camera.
+PINCH_RATIO = 0.30
+PINCH_MIN_PIXELS = 12
 FIST_CONFIRM_FRAMES = 5
+CLEAR_FISTS_NEEDED = 2
+CLEAR_FIST_WINDOW = 2.5
 CAMERA_INDEX = 0
 
 FREE_DRAW = 0
@@ -66,7 +72,11 @@ def normalized_distance(a, b):
 
 
 def is_pinching(hand, width, height):
-    return distance(hand[4], hand[8], width, height) < PINCH_THRESHOLD
+    gap = distance(hand[4], hand[8], width, height)
+    # Hand size = wrist to middle finger base.
+    hand_size = distance(hand[0], hand[9], width, height)
+    limit = max(PINCH_MIN_PIXELS, hand_size * PINCH_RATIO)
+    return gap < limit
 
 
 def pinch_position(hand, width, height):
@@ -254,6 +264,47 @@ def activate_toolbar(target):
 # ==========================================
 # CAMERA + MAIN LOOP
 # ==========================================
+class CameraReader:
+    """Read frames in a background thread and keep only the newest frame.
+
+    Windows often ignores CAP_PROP_BUFFERSIZE, so the camera driver can queue
+    old frames. Reading in a thread lets the app skip the queue and always
+    draw with the latest frame.
+    """
+
+    def __init__(self, camera):
+        self.camera = camera
+        self._lock = threading.Lock()
+        self._frame = None
+        self._has_new_frame = False
+        self._running = True
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _read_loop(self):
+        while self._running:
+            ok, frame = self.camera.read()
+            if not ok or frame is None:
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                self._frame = frame
+                self._has_new_frame = True
+
+    def read(self):
+        """Return (True, frame) once per new frame, else (False, None)."""
+        with self._lock:
+            if not self._has_new_frame:
+                return False, None
+            self._has_new_frame = False
+            return True, self._frame
+
+    def release(self):
+        self._running = False
+        self.camera.release()
+        self._thread.join(timeout=1.0)
+
+
 def open_camera():
     camera = cv2.VideoCapture(CAMERA_INDEX)
     if not camera.isOpened():
@@ -269,7 +320,7 @@ def open_camera():
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
     # Keep only the newest frame in the camera queue to reduce latency.
     camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return camera
+    return CameraReader(camera)
 
 
 def main():
@@ -296,7 +347,7 @@ def main():
     print("HANDSPELL READY")
     print("FREE DRAW: Pinch and move to draw or erase.")
     print("INDEX POINT: Select ERASE/COLOR. INDEX + MIDDLE touching: slide across top bar.")
-    print("FREE DRAW: One fist clears the canvas.")
+    print("FREE DRAW: Make a fist twice to clear the canvas.")
     print("GEOMETRY: Two pinches = line; one pinch + one open hand = triangle;")
     print("          both open hands = quadrilateral.")
     print("BOTH FISTS: Switch modes | C: Clear | Q: Quit")
@@ -305,6 +356,8 @@ def main():
     fist_was_active = False
     clear_frames = 0
     clear_was_active = False
+    clear_fists_done = 0
+    last_clear_fist_time = 0.0
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -315,7 +368,7 @@ def main():
 
     try:
         with HandLandmarker.create_from_options(options) as landmarker:
-            while camera.isOpened():
+            while True:
                 success, frame = camera.read()
                 if not success or frame is None:
                     failed_reads += 1
@@ -401,6 +454,7 @@ def main():
                     drawing.stop_drawing()
                     clear_frames = 0
                     clear_was_active = False
+                    clear_fists_done = 0
                     print("MODE:", "GEOMETRY" if mode == GEOMETRY else "FREE DRAW")
                     fist_was_active = True
                 if not both_fists:
@@ -419,14 +473,27 @@ def main():
                     clear_frames = 0
                     clear_was_active = False
 
+                now_fist = time.monotonic()
                 if (
                     mode == FREE_DRAW
                     and clear_frames >= FIST_CONFIRM_FRAMES
                     and not clear_was_active
                 ):
-                    drawing.clear()
                     clear_was_active = True
-                    print("CANVAS CLEARED")
+                    # Each confirmed fist counts once. Two fast fists clear the canvas.
+                    if now_fist - last_clear_fist_time > CLEAR_FIST_WINDOW:
+                        clear_fists_done = 0
+                    clear_fists_done += 1
+                    last_clear_fist_time = now_fist
+                    if clear_fists_done >= CLEAR_FISTS_NEEDED:
+                        drawing.clear()
+                        clear_fists_done = 0
+                        print("CANVAS CLEARED")
+                    else:
+                        print(
+                            f"FIST {clear_fists_done}/{CLEAR_FISTS_NEEDED}: "
+                            "make one more fist to clear"
+                        )
 
                 # ---------------- FREE DRAW MODE ----------------
                 if mode == FREE_DRAW:
@@ -499,7 +566,7 @@ def main():
                 cv2.putText(frame, f"FPS: {int(fps)}", (15, 140),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 instruction = (
-                    "PINCH: DRAW/ERASE | ONE FIST: CLEAR"
+                    "PINCH: DRAW/ERASE | FIST TWICE: CLEAR"
                     if mode == FREE_DRAW else "PINCH: LINE | OPEN: SHAPE"
                 )
                 cv2.putText(frame, instruction, (15, height - 35),
@@ -507,6 +574,14 @@ def main():
                 cv2.putText(frame, "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
                             (15, height - 15), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (220, 220, 220), 1)
+
+                if (
+                    mode == FREE_DRAW
+                    and clear_fists_done == 1
+                    and now_fist - last_clear_fist_time < CLEAR_FIST_WINDOW
+                ):
+                    cv2.putText(frame, "MAKE ONE MORE FIST TO CLEAR", (15, 168),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 140, 255), 2)
 
                 if mode == FREE_DRAW:
                     draw_toolbar(frame)
@@ -523,6 +598,7 @@ def main():
                     drawing.clear()
                     clear_frames = 0
                     clear_was_active = False
+                    clear_fists_done = 0
 
     finally:
         camera.release()

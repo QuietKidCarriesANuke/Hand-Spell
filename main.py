@@ -21,6 +21,10 @@ PINCH_MIN_PIXELS = 12
 FIST_CONFIRM_FRAMES = 5
 CLEAR_FISTS_NEEDED = 2
 CLEAR_FIST_WINDOW = 2.5
+# A closed fist swung sideways undoes (left) or redoes (right).
+SWING_DISTANCE = 85
+SWING_TIME_WINDOW = 0.8
+SWING_STILL_RADIUS = 30
 CAMERA_INDEX = 0
 
 FREE_DRAW = 0
@@ -52,8 +56,40 @@ COLORS = [
     ("ORANGE", (0, 145, 255)),
     ("WHITE", (245, 245, 245)),
     ("PURPLE", (190, 80, 255)),
+    ("RED", (50, 50, 255)),
+    ("BLUE", (255, 90, 40)),
+    ("YELLOW", (40, 235, 255)),
+    ("MAGENTA", (255, 60, 220)),
+    ("TEAL", (170, 170, 30)),
+    ("GOLD", (30, 190, 255)),
+    ("SKY", (255, 210, 120)),
+    ("MINT", (170, 255, 190)),
+    ("LAVENDER", (255, 180, 230)),
+    ("CRIMSON", (40, 20, 210)),
+    ("AZURE", (255, 150, 30)),
+    ("TURQUOISE", (200, 230, 60)),
+    ("VIOLET", (255, 110, 190)),
+    ("PEACH", (140, 200, 255)),
+    ("INDIGO", (170, 40, 90)),
+    ("LIME", (40, 255, 170)),
+    ("SALMON", (100, 140, 255)),
+    ("SILVER", (190, 190, 190)),
+    ("BRONZE", (40, 110, 180)),
+    ("DARK", (45, 45, 45)),
 ]
 color_index = 0
+# Swatch row under the toolbar. Index finger points at a swatch to pick it.
+SWATCH_SIZE = 18
+SWATCH_GAP = 4
+PALETTE_X = 18
+PALETTE_Y = 90
+
+# Geometry shape shading: transparent gray with //// hatch lines.
+HATCH_FILL_COLOR = (200, 200, 200)
+HATCH_FILL_ALPHA = 0.35
+HATCH_LINE_COLOR = (60, 60, 60)
+HATCH_LINE_ALPHA = 0.55
+HATCH_SPACING = 8
 BRUSH_SIZES = [3, 5, 8, 12, 18]
 size_index = 1
 
@@ -169,6 +205,44 @@ def sort_polygon_points(points):
     )
 
 
+def fill_hatched_polygon(frame, points):
+    """Fill a closed shape with transparent gray and //// hatch lines."""
+    if len(points) < 3:
+        return
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    x1 = max(0, min(xs) - 1)
+    y1 = max(0, min(ys) - 1)
+    x2 = min(frame.shape[1], max(xs) + 2)
+    y2 = min(frame.shape[0], max(ys) + 2)
+    if x1 >= x2 or y1 >= y2:
+        return
+    w, h = x2 - x1, y2 - y1
+    mask = np.zeros((h, w), dtype=np.uint8)
+    polygon = np.array([[p[0] - x1, p[1] - y1] for p in points], dtype=np.int32)
+    cv2.fillPoly(mask, [polygon], 255, cv2.LINE_8)
+    inside = mask > 0
+    if not inside.any():
+        return
+
+    roi = frame[y1:y2, x1:x2]
+    result = roi.astype(np.float32)
+    # Transparent gray shade, inside the shape only.
+    fill = np.array(HATCH_FILL_COLOR, dtype=np.float32)
+    result[inside] = (
+        result[inside] * (1.0 - HATCH_FILL_ALPHA) + fill * HATCH_FILL_ALPHA
+    )
+    # Hatch lines in the "/" direction, clipped to the shape.
+    hatch = np.zeros((h, w), dtype=np.uint8)
+    for offset in range(0, w + h, HATCH_SPACING):
+        cv2.line(hatch, (offset, 0), (0, offset), 255, 1, cv2.LINE_AA)
+    strength = (hatch.astype(np.float32) / 255.0) * HATCH_LINE_ALPHA
+    strength[~inside] = 0.0
+    line_color = np.array(HATCH_LINE_COLOR, dtype=np.float32)
+    result = result * (1.0 - strength[..., None]) + line_color * strength[..., None]
+    frame[y1:y2, x1:x2] = np.clip(result, 0, 255).astype(np.uint8)
+
+
 def draw_polygon(frame, points, color=(255, 220, 40), closed=False):
     if len(points) < 2:
         return
@@ -209,6 +283,11 @@ def draw_toolbar_icon(frame, key, x1, y1, color):
             cv2.circle(frame, (cx + dx, cy + dy), 2, dot, -1, cv2.LINE_AA)
 
 
+def palette_box(index):
+    x1 = PALETTE_X + index * (SWATCH_SIZE + SWATCH_GAP)
+    return (x1, PALETTE_Y, x1 + SWATCH_SIZE, PALETTE_Y + SWATCH_SIZE)
+
+
 def draw_toolbar(frame):
     """Free-draw controls only. Geometry mode deliberately has a clean HUD."""
     labels = [
@@ -239,6 +318,16 @@ def draw_toolbar(frame):
                 (x1 + 12, y1 + 20), cv2.FONT_HERSHEY_SIMPLEX,
                 0.43, (245, 245, 245), 1, cv2.LINE_AA)
 
+    # All color swatches. Point with the index finger to pick one.
+    for index, (_, color) in enumerate(COLORS):
+        sx1, sy1, sx2, sy2 = palette_box(index)
+        cv2.rectangle(frame, (sx1, sy1), (sx2, sy2), color, -1)
+        if index == color_index:
+            cv2.rectangle(frame, (sx1 - 2, sy1 - 2), (sx2 + 2, sy2 + 2),
+                          (245, 245, 245), 2)
+        else:
+            cv2.rectangle(frame, (sx1, sy1), (sx2, sy2), (90, 90, 90), 1)
+
 
 def set_thickness_from_x(x):
     x1, _, x2, _ = SLIDER_BOX
@@ -255,6 +344,12 @@ def activate_toolbar(target):
         print("ERASER:", "ON" if drawing.eraser else "OFF")
     elif target == "color":
         color_index = (color_index + 1) % len(COLORS)
+        name, color = COLORS[color_index]
+        drawing.set_color(color)
+        drawing.eraser = False
+        print("COLOR:", name)
+    elif target.startswith("swatch:"):
+        color_index = int(target.split(":", 1)[1])
         name, color = COLORS[color_index]
         drawing.set_color(color)
         drawing.eraser = False
@@ -348,6 +443,7 @@ def main():
     print("FREE DRAW: Pinch and move to draw or erase.")
     print("INDEX POINT: Select ERASE/COLOR. INDEX + MIDDLE touching: slide across top bar.")
     print("FREE DRAW: Make a fist twice to clear the canvas.")
+    print("FREE DRAW: Swing a fist left to undo, right to redo.")
     print("GEOMETRY: Two pinches = line; one pinch + one open hand = triangle;")
     print("          both open hands = quadrilateral.")
     print("BOTH FISTS: Switch modes | C: Clear | Q: Quit")
@@ -358,6 +454,10 @@ def main():
     clear_was_active = False
     clear_fists_done = 0
     last_clear_fist_time = 0.0
+    # (x, time) of the fist when it started its current swing or hold.
+    single_fist_x_start = None
+    # After a swing, the fist must open before it can count for clearing.
+    swing_blocked = False
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -427,10 +527,16 @@ def main():
                                 toolbar_target = name
                                 index_toolbar_hand = hand_data
                                 break
+                        if toolbar_target is None:
+                            for index in range(len(COLORS)):
+                                if point_in_box(tip, palette_box(index)):
+                                    toolbar_target = f"swatch:{index}"
+                                    index_toolbar_hand = hand_data
+                                    break
                         if toolbar_target:
                             break
 
-                if toolbar_target in ("eraser", "color") and toolbar_target != last_toolbar_target:
+                if toolbar_target is not None and toolbar_target != last_toolbar_target:
                     activate_toolbar(toolbar_target)
                 if slider_hand is not None:
                     set_thickness_from_x(slider_hand["slider_point"][0])
@@ -460,20 +566,56 @@ def main():
                 if not both_fists:
                     fist_was_active = False
 
-                # ---------------- ONE FIST: CLEAR CANVAS ----------------
+                # ---------------- ONE FIST: SWING = UNDO/REDO, HOLD = CLEAR ----------------
                 single_fist = (
                     len(hand_states) >= 1
                     and sum(h["fist"] for h in hand_states) == 1
                     and not both_fists
                     and not toolbar_hand_present
                 )
+                now_fist = time.monotonic()
+                fist_x = None
                 if mode == FREE_DRAW and single_fist:
+                    fist_hand = next(h for h in hand_states if h["fist"])
+                    # Middle finger base is a stable point on a closed fist.
+                    fist_x = int(fist_hand["landmarks"][9].x * width)
+
+                if fist_x is None:
+                    single_fist_x_start = None
+                    swing_blocked = False
+                else:
+                    if (
+                        single_fist_x_start is None
+                        or now_fist - single_fist_x_start[1] > SWING_TIME_WINDOW
+                    ):
+                        single_fist_x_start = (fist_x, now_fist)
+                    dx = fist_x - single_fist_x_start[0]
+                    if (
+                        not swing_blocked
+                        and abs(dx) >= SWING_DISTANCE
+                        and now_fist - single_fist_x_start[1] <= SWING_TIME_WINDOW
+                    ):
+                        # Left swing = undo, right swing = redo. One per fist hold.
+                        if dx < 0:
+                            print("UNDO" if drawing.undo() else "UNDO: NOTHING TO UNDO")
+                        else:
+                            print("REDO" if drawing.redo() else "REDO: NOTHING TO REDO")
+                        single_fist_x_start = (fist_x, now_fist)
+                        swing_blocked = True
+
+                # A swinging or displaced fist is not a still fist hold.
+                fist_moved = (
+                    single_fist
+                    and single_fist_x_start is not None
+                    and abs(fist_x - single_fist_x_start[0]) >= SWING_STILL_RADIUS
+                )
+                holding_fist = single_fist and not swing_blocked and not fist_moved
+                if mode == FREE_DRAW and holding_fist:
                     clear_frames += 1
                 else:
                     clear_frames = 0
                     clear_was_active = False
 
-                now_fist = time.monotonic()
                 if (
                     mode == FREE_DRAW
                     and clear_frames >= FIST_CONFIRM_FRAMES
@@ -547,10 +689,12 @@ def main():
                     elif len(pinching_hands) == 1 and len(geometry_points) == 2:
                         # One pinched hand + one unpinched hand create a triangle.
                         triangle = sort_polygon_points(geometry_points + [pinching_hands[0]])
+                        fill_hatched_polygon(frame, triangle)
                         draw_polygon(frame, triangle, closed=True)
                     elif len(pinching_hands) == 0 and len(geometry_points) == 4:
                         # Both hands unpinched: four thumb/index vertices.
                         quadrilateral = sort_polygon_points(geometry_points)
+                        fill_hatched_polygon(frame, quadrilateral)
                         draw_polygon(frame, quadrilateral, closed=True)
                     else:
                         for point in geometry_points:
@@ -561,26 +705,33 @@ def main():
                 fps = 1.0 / max(now - previous_time, 0.001)
                 previous_time = now
                 mode_name = "GEOMETRY MODE" if mode == GEOMETRY else "FREE DRAW MODE"
-                cv2.putText(frame, f"HANDSPELL | {mode_name}", (15, 112),
+                cv2.putText(frame, f"HANDSPELL | {mode_name}", (15, 134),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
-                cv2.putText(frame, f"FPS: {int(fps)}", (15, 140),
+                cv2.putText(frame, f"FPS: {int(fps)}", (15, 160),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 instruction = (
                     "PINCH: DRAW/ERASE | FIST TWICE: CLEAR"
                     if mode == FREE_DRAW else "PINCH: LINE | OPEN: SHAPE"
                 )
-                cv2.putText(frame, instruction, (15, height - 35),
+                cv2.putText(frame, instruction, (15, height - 55),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
-                cv2.putText(frame, "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
-                            (15, height - 15), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.45, (220, 220, 220), 1)
+                second_line = (
+                    "FIST SWING LEFT: UNDO | RIGHT: REDO"
+                    if mode == FREE_DRAW else "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT"
+                )
+                cv2.putText(frame, second_line, (15, height - 35),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+                if mode == FREE_DRAW:
+                    cv2.putText(frame, "BOTH FISTS: SWITCH | C: CLEAR | Q: QUIT",
+                                (15, height - 15), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.45, (220, 220, 220), 1)
 
                 if (
                     mode == FREE_DRAW
                     and clear_fists_done == 1
                     and now_fist - last_clear_fist_time < CLEAR_FIST_WINDOW
                 ):
-                    cv2.putText(frame, "MAKE ONE MORE FIST TO CLEAR", (15, 168),
+                    cv2.putText(frame, "MAKE ONE MORE FIST TO CLEAR", (15, 188),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 140, 255), 2)
 
                 if mode == FREE_DRAW:

@@ -1,6 +1,9 @@
 import cv2
 import numpy as np
 
+# How many undo steps to keep. Each step holds one canvas copy (about 1.2 MB).
+HISTORY_LIMIT = 25
+
 
 class DrawingEngine:
     """Persistent transparent drawing layer for the HANDSPELL camera view."""
@@ -17,6 +20,10 @@ class DrawingEngine:
         # After an erase the box can be too large until render() reshapes it.
         self.bounds = None
         self.bounds_need_refresh = False
+        # Each undo step is the canvas before one stroke or one clear.
+        self.undo_stack = []
+        self.redo_stack = []
+        self._stroke_open = False
 
     def set_color(self, color):
         if len(color) != 3:
@@ -63,10 +70,52 @@ class DrawingEngine:
             cv2.line(self.canvas, start, end, (*self.color, 255),
                      thickness, cv2.LINE_AA)
 
+    def _push_undo(self):
+        self.undo_stack.append(self.canvas.copy())
+        if len(self.undo_stack) > HISTORY_LIMIT:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def begin_stroke(self):
+        """Save one undo step at the start of a new stroke."""
+        if self._stroke_open:
+            return
+        self._push_undo()
+        self._stroke_open = True
+
+    def _fit_canvas(self, canvas):
+        if canvas.shape[:2] != (self.height, self.width):
+            canvas = cv2.resize(canvas, (self.width, self.height),
+                                interpolation=cv2.INTER_NEAREST)
+        return canvas
+
+    def undo(self):
+        """Remove the last stroke or clear. Return True if something changed."""
+        self.stop_drawing()
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self.canvas.copy())
+        self.canvas = self._fit_canvas(self.undo_stack.pop())
+        self.bounds_need_refresh = True
+        return True
+
+    def redo(self):
+        """Put back the last undone stroke or clear. Return True if something changed."""
+        self.stop_drawing()
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self.canvas.copy())
+        if len(self.undo_stack) > HISTORY_LIMIT:
+            self.undo_stack.pop(0)
+        self.canvas = self._fit_canvas(self.redo_stack.pop())
+        self.bounds_need_refresh = True
+        return True
+
     def draw(self, point, thickness=None):
         point = (int(point[0]), int(point[1]))
         thickness = max(1, int(thickness or self.base_width))
         if self.previous_point is not None:
+            self.begin_stroke()
             self._paint(self.previous_point, point, thickness)
         self.previous_point = point
 
@@ -74,15 +123,20 @@ class DrawingEngine:
         start = (int(start[0]), int(start[1]))
         end = (int(end[0]), int(end[1]))
         thickness = max(1, int(thickness or self.base_width))
+        self.begin_stroke()
         self._paint(start, end, thickness)
         self.previous_point = None
 
     def stop_drawing(self):
         self.previous_point = None
+        self._stroke_open = False
 
     def clear(self):
+        if self.bounds is not None:
+            self._push_undo()
         self.canvas[:] = 0
         self.previous_point = None
+        self._stroke_open = False
         self.bounds = None
         self.bounds_need_refresh = False
 

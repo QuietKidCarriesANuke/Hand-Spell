@@ -84,6 +84,22 @@ MAGIC_CAST_COOLDOWN = 0.30   # minimum time between two casts
 MAGIC_FLASH_TIME = 1.0
 MAGIC_FLASH_Y = 150          # above the hand, so the spell stays visible
 MAGIC_RING_RADIUS = 34
+# Two hands with two different signs cast one stronger combo spell.
+MAGIC_COMBO_HOLD = 0.30
+MAGIC_COMBO_COOLDOWN = 0.55
+COMBO_FLASH_TIME = 1.4
+COMBO_SPELLS = {
+    "FIST+PALM": ("INFERNO WAVE", (0, 115, 255)),
+    "FIST+PEACE": ("PLASMA STORM", (70, 190, 255)),
+    "FIST+HORNS": ("METEOR SHOWER", (0, 175, 255)),
+    "FIST+PINCH": ("SUPERNOVA", (130, 225, 255)),
+    "HORNS+PALM": ("GLACIER AEGIS", (255, 225, 140)),
+    "HORNS+PEACE": ("BLIZZARD STRIKE", (255, 240, 170)),
+    "HORNS+PINCH": ("FROZEN SINGULARITY", (255, 205, 130)),
+    "PALM+PEACE": ("TESLA DOME", (255, 235, 90)),
+    "PALM+PINCH": ("ASTRAL GATE", (255, 130, 240)),
+    "PEACE+PINCH": ("STARFALL", (255, 185, 250)),
+}
 
 drawing = DrawingEngine(WIDTH, HEIGHT)
 
@@ -293,6 +309,18 @@ def magic_sign_info(sign):
     return "", (160, 165, 180)
 
 
+def combo_key(sign_a, sign_b):
+    return "+".join(sorted((sign_a, sign_b)))
+
+
+def combo_info(key):
+    return COMBO_SPELLS.get(key, ("", (255, 210, 120)))
+
+
+def combo_spell_lookup(key):
+    return combo_info(key)[0]
+
+
 class SpellCaster:
     """Turns a held hand sign into one spell cast.
 
@@ -301,7 +329,13 @@ class SpellCaster:
     it is released or another sign takes its place.
     """
 
-    def __init__(self):
+    def __init__(self, hold=MAGIC_SIGN_HOLD, cooldown=MAGIC_CAST_COOLDOWN,
+                 spell_lookup=None):
+        self.hold = hold
+        self.cooldown = cooldown
+        self.spell_lookup = spell_lookup or (
+            lambda name: magic_sign_info(name)[0]
+        )
         self.reset()
 
     def reset(self):
@@ -327,12 +361,12 @@ class SpellCaster:
             self.sign = sign
             self.since = now
             self.latch = None
-        self.charge = min(1.0, (now - self.since) / MAGIC_SIGN_HOLD)
+        self.charge = min(1.0, (now - self.since) / self.hold)
         if (self.charge >= 1.0 and self.latch != sign
-                and now - self.last_cast >= MAGIC_CAST_COOLDOWN):
+                and now - self.last_cast >= self.cooldown):
             self.latch = sign
             self.last_cast = now
-            return magic_sign_info(sign)[0]
+            return self.spell_lookup(sign)
         return None
 
 
@@ -549,9 +583,54 @@ def _fade_color(color, factor):
             int(color[2] * factor))
 
 
-def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until,
-                   flash_color=(235, 120, 255)):
+def draw_cast_ring(frame, origin, color, charge, charged, now):
+    """Charge ring with three orbiting sparks around one hand."""
+    ring = color if charged else _fade_color(color, 0.4)
+    radius = MAGIC_RING_RADIUS
+    cv2.circle(frame, origin, radius + 4, _fade_color(color, 0.25), 1,
+               cv2.LINE_AA)
+    arc_ratio = 1.0 if charged else charge
+    if arc_ratio > 0.0:
+        cv2.ellipse(frame, origin, (radius, radius), 0,
+                    -90, -90 + int(360 * arc_ratio), ring, 3, cv2.LINE_AA)
+    for dot in range(3):
+        angle = now * (5.0 if charged else 2.5) + dot * math.tau / 3
+        point = (int(origin[0] + math.cos(angle) * radius),
+                 int(origin[1] + math.sin(angle) * radius))
+        cv2.circle(frame, point, 3, ring, -1, cv2.LINE_AA)
+
+
+def draw_combo_link(frame, anchors, color, charge, charged, now):
+    """Energy link between two hands while a combo spell charges."""
+    first, second = anchors
+    strength = 1.0 if charged else charge
+    glow = _fade_color(color, 0.35 + 0.35 * strength)
+    cv2.line(frame, first, second, glow, 2 + int(2 * strength), cv2.LINE_AA)
+    for spark in range(4):
+        phase = (now * (2.2 if charged else 1.2) + spark / 4.0) % 1.0
+        point = (
+            int(first[0] + (second[0] - first[0]) * phase),
+            int(first[1] + (second[1] - first[1]) * phase),
+        )
+        cv2.circle(frame, point, 4, _fade_color(color, 0.95), -1, cv2.LINE_AA)
+    for anchor in anchors:
+        cv2.circle(frame, anchor, MAGIC_RING_RADIUS, glow, 2, cv2.LINE_AA)
+    midpoint = ((first[0] + second[0]) // 2, (first[1] + second[1]) // 2)
+    orb = int(8 + 14 * strength)
+    cv2.circle(frame, midpoint, orb + 6, _fade_color(color, 0.35), 2,
+               cv2.LINE_AA)
+    cv2.circle(frame, midpoint, orb, _fade_color(color, 0.85), -1,
+               cv2.LINE_AA)
+    cv2.circle(frame, midpoint, max(2, orb // 2), (255, 255, 255), -1,
+               cv2.LINE_AA)
+
+
+def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
+                   flash_color=(235, 120, 255), combo_name="",
+                   combo_color=(255, 210, 120),
+                   flash_duration=MAGIC_FLASH_TIME):
     """Compact glass panel with the five signs and cast progress."""
+    active = set(active_signs)
     x1, y1, x2, y2 = 14, 12, 306, 76
     blend_panel(frame, (x1, y1), (x2, y2))
     cv2.rectangle(frame, (x1, y1), (x2, y2), (120, 70, 140), 1)
@@ -560,20 +639,29 @@ def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until,
     title = "MAGIC SIGNS"
     put_label(frame, title, (x1 + 10, y1 + 19), 0.36, (235, 160, 255), 1)
     title_w = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
-    if active_sign:
-        hint, hint_color = magic_sign_info(active_sign)
+    if combo_name:
+        hint, hint_color = f"COMBO: {combo_name}", combo_color
+    elif active_signs:
+        hint, hint_color = magic_sign_info(next(iter(active_signs)))
     else:
         hint, hint_color = "HOLD A SIGN TO CAST", (220, 225, 235)
-    hint_w = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
-    hint_x = max(x2 - 10 - hint_w, x1 + 20 + title_w)
-    put_label(frame, hint, (hint_x, y1 + 19), 0.36, hint_color, 1)
+    hint_scale = 0.36
+    left_limit = x1 + 20 + title_w
+    hint_w = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, hint_scale,
+                             1)[0][0]
+    if x2 - 10 - hint_w < left_limit:
+        hint_scale = 0.30
+        hint_w = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, hint_scale,
+                                 1)[0][0]
+    hint_x = max(x2 - 10 - hint_w, left_limit)
+    put_label(frame, hint, (hint_x, y1 + 19), hint_scale, hint_color, 1)
 
     chip_w, chip_h, gap = 50, 24, 6
     chip_x0 = x1 + 10
     chip_y = y1 + 30
     for position, (sign, _, sign_color) in enumerate(MAGIC_SIGNS):
         cx = chip_x0 + position * (chip_w + gap)
-        if sign == active_sign:
+        if sign in active:
             glow = tuple(int(c * 0.4) for c in sign_color)
             cv2.rectangle(frame, (cx - 2, chip_y - 2),
                           (cx + chip_w + 2, chip_y + chip_h + 2), glow, 1)
@@ -583,9 +671,10 @@ def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until,
                           sign_color, 2)
             bar_w = int((chip_w - 2) * max(0.0, min(1.0, charge)))
             if bar_w > 0:
+                bar_color = combo_color if combo_name else sign_color
                 cv2.rectangle(frame, (cx + 1, chip_y + chip_h - 4),
                               (cx + 1 + bar_w, chip_y + chip_h - 1),
-                              sign_color, -1)
+                              bar_color, -1)
             text_color = (248, 248, 248)
         else:
             cv2.rectangle(frame, (cx, chip_y), (cx + chip_w, chip_y + chip_h),
@@ -599,7 +688,7 @@ def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until,
 
     if flash_text and now < flash_until:
         draw_spell_flash(frame, flash_text, now, flash_until,
-                         MAGIC_FLASH_TIME, flash_color, MAGIC_FLASH_Y)
+                         flash_duration, flash_color, MAGIC_FLASH_Y)
 
 
 def sort_polygon_points(points):
@@ -949,6 +1038,7 @@ def main():
     print("GEOMETRY: Two pinches = line; pinch + open hands = shaded shape.")
     print("GEOMETRY: Make a fist twice to track the next finger (thumb + index first).")
     print("MAGIC: Hold a sign to cast: fist=fire, palm=shield, peace=storm, horns=frost, pinch=orb.")
+    print("MAGIC COMBO: Hold two different signs with both hands for a combo spell.")
     print("BOTH FISTS: Switch modes (Free Draw, Geometry, Magic) | C: Clear | Q: Quit")
 
     fist_frames = 0
@@ -967,15 +1057,22 @@ def main():
     geo_flash_text = ""
     geo_flash_until = 0.0
     smoother = PointSmoother()
-    # Magic mode: signs and active spell effects.
+    # Magic mode: single signs, two-hand combos and active spell effects.
     magic_engine = MagicEngine()
     caster = SpellCaster()
-    magic_sign = None
+    combo_caster = SpellCaster(
+        MAGIC_COMBO_HOLD, MAGIC_COMBO_COOLDOWN, combo_spell_lookup
+    )
+    magic_signs = ()
     magic_origin = None
+    magic_anchors = None
     magic_charge = 0.0
     magic_flash_text = ""
     magic_flash_until = 0.0
     magic_flash_color = (235, 120, 255)
+    magic_flash_duration = MAGIC_FLASH_TIME
+    magic_combo_name = ""
+    magic_combo_color = (255, 210, 120)
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -1095,11 +1192,14 @@ def main():
                     fist_tracker.reset()
                     magic_engine.reset()
                     caster.reset()
-                    magic_sign = None
+                    combo_caster.reset()
+                    magic_signs = ()
                     magic_origin = None
+                    magic_anchors = None
                     magic_charge = 0.0
                     magic_flash_text = ""
                     magic_flash_until = 0.0
+                    magic_combo_name = ""
                     mode_label = (
                         "GEOMETRY" if mode == GEOMETRY
                         else "MAGIC" if mode == MAGIC
@@ -1311,60 +1411,91 @@ def main():
                             smoother.smooth(("magic", hand_slot), raw_origin),
                         ))
 
-                    # Keep the sign that is already charging when two hands
-                    # show different signs, so the cast does not flicker.
-                    chosen = None
-                    if caster.sign is not None:
-                        chosen = next(
-                            (item for item in candidates
-                             if item[0] == caster.sign), None
-                        )
-                    if chosen is None and candidates:
-                        chosen = candidates[0]
-                    if chosen is not None:
-                        magic_origin = chosen[1]
+                    # Both fists is the mode switch gesture, not a spell.
+                    if (len(candidates) == 2
+                            and candidates[0][0] == "FIST"
+                            and candidates[1][0] == "FIST"):
+                        candidates = []
 
-                    spell = caster.update(
-                        chosen[0] if chosen else None, now_fist
-                    )
-                    magic_sign = caster.sign
-                    magic_charge = caster.charge
-                    if spell is not None and magic_origin is not None:
-                        magic_engine.cast(spell, magic_origin, now_fist)
-                        _, magic_flash_color = magic_sign_info(magic_sign)
-                        magic_flash_text = spell
-                        magic_flash_until = now_fist + MAGIC_FLASH_TIME
-                        print("SPELL:", spell)
+                    # Two hands with two different signs start a combo spell.
+                    pair_key = None
+                    if (len(candidates) >= 2
+                            and candidates[0][0] != candidates[1][0]):
+                        key = combo_key(candidates[0][0], candidates[1][0])
+                        if key in COMBO_SPELLS:
+                            pair_key = key
+                            magic_anchors = tuple(sorted(
+                                (candidates[0][1], candidates[1][1]),
+                                key=lambda point: point[0],
+                            ))
 
-                    if magic_sign is not None and magic_origin is not None:
-                        _, sign_color = magic_sign_info(magic_sign)
-                        charged = caster.latch == magic_sign
-                        ring = sign_color if charged else _fade_color(
-                            sign_color, 0.4
+                    magic_signs = ()
+                    magic_combo_name = ""
+                    if pair_key is not None or combo_caster.sign is not None:
+                        # Combo charge: the single-sign caster waits.
+                        spell = combo_caster.update(pair_key, now_fist)
+                        caster.update(None, now_fist)
+                        active_combo = combo_caster.sign
+                        magic_charge = combo_caster.charge
+                        if active_combo is not None:
+                            magic_combo_name, magic_combo_color = combo_info(
+                                active_combo
+                            )
+                            magic_signs = tuple(active_combo.split("+"))
+                        if spell is not None and magic_anchors is not None:
+                            first, second = magic_anchors
+                            midpoint = (
+                                (first[0] + second[0]) // 2,
+                                (first[1] + second[1]) // 2,
+                            )
+                            magic_engine.cast(spell, midpoint, now_fist,
+                                              anchors=magic_anchors)
+                            magic_flash_color = magic_combo_color
+                            magic_flash_duration = COMBO_FLASH_TIME
+                            magic_flash_text = spell
+                            magic_flash_until = now_fist + COMBO_FLASH_TIME
+                            print("COMBO:", spell)
+                        if (active_combo is not None
+                                and magic_anchors is not None):
+                            draw_combo_link(
+                                frame, magic_anchors, magic_combo_color,
+                                magic_charge,
+                                combo_caster.latch == active_combo,
+                                now_fist,
+                            )
+                    else:
+                        # One sign: keep the sign that is already charging
+                        # when two hands show the same sign.
+                        chosen = None
+                        if caster.sign is not None:
+                            chosen = next(
+                                (item for item in candidates
+                                 if item[0] == caster.sign), None
+                            )
+                        if chosen is None and candidates:
+                            chosen = candidates[0]
+                        if chosen is not None:
+                            magic_origin = chosen[1]
+                        spell = caster.update(
+                            chosen[0] if chosen else None, now_fist
                         )
-                        radius = MAGIC_RING_RADIUS
-                        cv2.circle(frame, magic_origin, radius + 4,
-                                   _fade_color(sign_color, 0.25), 1,
-                                   cv2.LINE_AA)
-                        arc_ratio = 1.0 if charged else magic_charge
-                        if arc_ratio > 0.0:
-                            cv2.ellipse(
-                                frame, magic_origin, (radius, radius), 0,
-                                -90, -90 + int(360 * arc_ratio), ring, 3,
-                                cv2.LINE_AA,
+                        magic_sign = caster.sign
+                        magic_charge = caster.charge
+                        if magic_sign is not None:
+                            magic_signs = (magic_sign,)
+                        if spell is not None and magic_origin is not None:
+                            magic_engine.cast(spell, magic_origin, now_fist)
+                            _, magic_flash_color = magic_sign_info(magic_sign)
+                            magic_flash_duration = MAGIC_FLASH_TIME
+                            magic_flash_text = spell
+                            magic_flash_until = now_fist + MAGIC_FLASH_TIME
+                            print("SPELL:", spell)
+                        if magic_sign is not None and magic_origin is not None:
+                            _, sign_color = magic_sign_info(magic_sign)
+                            draw_cast_ring(
+                                frame, magic_origin, sign_color, magic_charge,
+                                caster.latch == magic_sign, now_fist,
                             )
-                        # Small orbiting sparks show that the charge is alive.
-                        for dot in range(3):
-                            angle = (now_fist * (5.0 if charged else 2.5)
-                                     + dot * math.tau / 3)
-                            dot_point = (
-                                int(magic_origin[0]
-                                    + math.cos(angle) * radius),
-                                int(magic_origin[1]
-                                    + math.sin(angle) * radius),
-                            )
-                            cv2.circle(frame, dot_point, 3, ring, -1,
-                                       cv2.LINE_AA)
                     magic_engine.render(frame, now_fist)
 
                 # ---------------- INTERFACE ----------------
@@ -1403,9 +1534,9 @@ def main():
                     )
                 else:
                     instruction_lines = (
-                        "HOLD A SIGN TO CAST | BOTH FISTS: SWITCH",
+                        "HOLD SIGN: CAST | 2 SIGNS: COMBO | Q: QUIT",
                         "FIST: FIREBALL | PALM: SHIELD | PEACE: LIGHTNING",
-                        "HORNS: FROST | PINCH: ORB | Q: QUIT",
+                        "HORNS: FROST | PINCH: ORB | BOTH FISTS: SWITCH",
                     )
                 for line_index, line_text in enumerate(instruction_lines):
                     put_label(frame, line_text,
@@ -1441,9 +1572,10 @@ def main():
                         if magic_flash_text and now_fist < magic_flash_until
                         else ""
                     )
-                    draw_magic_hud(frame, magic_sign, magic_charge, now_fist,
+                    draw_magic_hud(frame, magic_signs, magic_charge, now_fist,
                                    flash, magic_flash_until,
-                                   magic_flash_color)
+                                   magic_flash_color, magic_combo_name,
+                                   magic_combo_color, magic_flash_duration)
                 for hand_data in hand_states:
                     if hand_data["index_pointing"]:
                         cv2.circle(frame, hand_data["index_tip"],

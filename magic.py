@@ -13,7 +13,21 @@ SPELL_DURATIONS = {
     "LIGHTNING": 0.5,
     "FROST": 1.4,
     "ARCANE ORB": 1.2,
+    # Two-hand combo spells (renderers live in combo.py).
+    "INFERNO WAVE": 1.9,
+    "PLASMA STORM": 1.7,
+    "METEOR SHOWER": 2.0,
+    "SUPERNOVA": 2.2,
+    "GLACIER AEGIS": 2.0,
+    "BLIZZARD STRIKE": 1.8,
+    "FROZEN SINGULARITY": 2.2,
+    "TESLA DOME": 1.9,
+    "ASTRAL GATE": 2.2,
+    "STARFALL": 2.0,
 }
+
+# Combo spell modules add their renderers and particle builders here.
+PART_BUILDERS = {}
 
 
 def _fade(color, factor):
@@ -64,6 +78,8 @@ def _shade_polygon(frame, points, color, alpha):
 def _make_parts(spell, seed):
     """Random particle tables, built once when the spell is cast."""
     rng = random.Random(seed)
+    if spell in PART_BUILDERS:
+        return PART_BUILDERS[spell](rng)
     if spell == "FIREBALL":
         return {
             "sparks": [
@@ -91,7 +107,7 @@ def _make_parts(spell, seed):
     return {}
 
 
-def _render_fireball(frame, origin, t, elapsed, seed, now, parts):
+def _render_fireball(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     heat = 1.0 - t
     burst = 190.0 * _ease_out(min(1.0, t / 0.45))
@@ -150,7 +166,7 @@ def _render_fireball(frame, origin, t, elapsed, seed, now, parts):
                    -1, cv2.LINE_AA)
 
 
-def _render_shield(frame, origin, t, elapsed, seed, now, parts):
+def _render_shield(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     envelope = min(1.0, t * 8.0)
     fade_out = 1.0 if t < 0.7 else max(0.0, (1.0 - t) / 0.3)
@@ -211,7 +227,7 @@ def _draw_bolt(frame, points, strength, width=3):
                      thickness, cv2.LINE_AA)
 
 
-def _render_lightning(frame, origin, t, elapsed, seed, now, parts):
+def _render_lightning(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     # New random seed every 1/30 s makes the bolt flicker like a real strike.
     rng = random.Random(seed * 31 + int(now * 30.0))
@@ -258,7 +274,7 @@ def _render_lightning(frame, origin, t, elapsed, seed, now, parts):
                    _fade((255, 255, 255), strength), -1, cv2.LINE_AA)
 
 
-def _render_frost(frame, origin, t, elapsed, seed, now, parts):
+def _render_frost(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     fade_out = 1.0 if t < 0.72 else max(0.0, (1.0 - t) / 0.28)
     grow = _ease_out(min(1.0, t / 0.3))
@@ -306,7 +322,7 @@ def _render_frost(frame, origin, t, elapsed, seed, now, parts):
                    -1, cv2.LINE_AA)
 
 
-def _render_arcane_orb(frame, origin, t, elapsed, seed, now, parts):
+def _render_arcane_orb(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     fade_out = 1.0 if t < 0.75 else max(0.0, (1.0 - t) / 0.25)
     grow = _ease_out(min(1.0, t / 0.35))
@@ -378,7 +394,7 @@ class MagicEngine:
     def reset(self):
         self.effects.clear()
 
-    def cast(self, spell, origin, now):
+    def cast(self, spell, origin, now, anchors=None):
         if spell not in SPELL_DURATIONS:
             return False
         seed = self._next_seed
@@ -390,6 +406,7 @@ class MagicEngine:
             "duration": SPELL_DURATIONS[spell],
             "seed": seed,
             "parts": _make_parts(spell, seed),
+            "anchors": anchors,
         })
         return True
 
@@ -403,6 +420,10 @@ class MagicEngine:
             progress = elapsed / effect["duration"]
             _RENDERERS[effect["spell"]](
                 frame, effect["origin"], progress, elapsed,
-                effect["seed"], now, effect["parts"],
+                effect["seed"], now, effect["parts"], effect["anchors"],
             )
         self.effects = alive
+
+
+# combo.py registers its renderers and particle builders into the tables above.
+import combo  # noqa: E402,F401

@@ -5,7 +5,7 @@ import numpy as np
 class DrawingEngine:
     """Persistent transparent drawing layer for the HANDSPELL camera view."""
 
-    def __init__(self, width=960, height=720):
+    def __init__(self, width=640, height=480):
         self.width = int(width)
         self.height = int(height)
         self.canvas = np.zeros((self.height, self.width, 4), dtype=np.uint8)
@@ -13,9 +13,10 @@ class DrawingEngine:
         self.color = (255, 220, 40)
         self.base_width = 5
         self.eraser = False
-        # Bounding box (x1, y1, x2, y2) of all pixels touched since clear.
-        # None means the canvas is empty.
-        self.dirty = None
+        # Box (x1, y1, x2, y2) around the paint. None means the canvas is empty.
+        # After an erase the box can be too large until render() reshapes it.
+        self.bounds = None
+        self.bounds_need_refresh = False
 
     def set_color(self, color):
         if len(color) != 3:
@@ -25,56 +26,55 @@ class DrawingEngine:
     def set_width(self, width):
         self.base_width = max(1, int(width))
 
-    def _mark_dirty(self, start, end, thickness):
+    def _add_to_bounds(self, start, end, thickness):
         # Padding covers the line radius and antialiased edges.
         pad = int(thickness) + 2
         x1 = int(min(start[0], end[0])) - pad
         y1 = int(min(start[1], end[1])) - pad
         x2 = int(max(start[0], end[0])) + pad
         y2 = int(max(start[1], end[1])) + pad
-        if self.dirty is None:
-            self.dirty = (x1, y1, x2, y2)
+        if self.bounds is None:
+            self.bounds = (x1, y1, x2, y2)
         else:
-            dx1, dy1, dx2, dy2 = self.dirty
-            self.dirty = (min(dx1, x1), min(dy1, y1), max(dx2, x2), max(dy2, y2))
+            bx1, by1, bx2, by2 = self.bounds
+            self.bounds = (min(bx1, x1), min(by1, y1), max(bx2, x2), max(by2, y2))
 
     def _erase_line(self, start, end, thickness):
-        # Use a mask on the segment area instead of the non-contiguous canvas slice.
+        # Erase only the area around the segment instead of the full canvas.
         pad = int(thickness) + 2
         x1 = max(0, min(start[0], end[0]) - pad)
         y1 = max(0, min(start[1], end[1]) - pad)
-        x2 = min(self.width - 1, max(start[0], end[0]) + pad)
-        y2 = min(self.height - 1, max(start[1], end[1]) + pad)
-        if x2 < x1 or y2 < y1:
+        x2 = min(self.width, max(start[0], end[0]) + pad + 1)
+        y2 = min(self.height, max(start[1], end[1]) + pad + 1)
+        if x1 >= x2 or y1 >= y2:
             return
-        mask = np.zeros((y2 - y1 + 1, x2 - x1 + 1), dtype=np.uint8)
+        mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
         cv2.line(mask, (start[0] - x1, start[1] - y1),
                  (end[0] - x1, end[1] - y1), 255, thickness, cv2.LINE_AA)
-        region = self.canvas[y1:y2 + 1, x1:x2 + 1]
+        region = self.canvas[y1:y2, x1:x2]
         region[mask > 0] = 0
+        self.bounds_need_refresh = True
+
+    def _paint(self, start, end, thickness):
+        self._add_to_bounds(start, end, thickness)
+        if self.eraser:
+            self._erase_line(start, end, thickness)
+        else:
+            cv2.line(self.canvas, start, end, (*self.color, 255),
+                     thickness, cv2.LINE_AA)
 
     def draw(self, point, thickness=None):
         point = (int(point[0]), int(point[1]))
         thickness = max(1, int(thickness or self.base_width))
         if self.previous_point is not None:
-            self._mark_dirty(self.previous_point, point, thickness)
-            if self.eraser:
-                self._erase_line(self.previous_point, point, thickness)
-            else:
-                cv2.line(self.canvas, self.previous_point, point,
-                         (*self.color, 255), thickness, cv2.LINE_AA)
+            self._paint(self.previous_point, point, thickness)
         self.previous_point = point
 
     def draw_line(self, start, end, thickness=None):
         start = (int(start[0]), int(start[1]))
         end = (int(end[0]), int(end[1]))
         thickness = max(1, int(thickness or self.base_width))
-        self._mark_dirty(start, end, thickness)
-        if self.eraser:
-            self._erase_line(start, end, thickness)
-        else:
-            cv2.line(self.canvas, start, end, (*self.color, 255),
-                     thickness, cv2.LINE_AA)
+        self._paint(start, end, thickness)
         self.previous_point = None
 
     def stop_drawing(self):
@@ -83,28 +83,34 @@ class DrawingEngine:
     def clear(self):
         self.canvas[:] = 0
         self.previous_point = None
-        self.dirty = None
+        self.bounds = None
+        self.bounds_need_refresh = False
+
+    def _refresh_bounds(self):
+        self.bounds_need_refresh = False
+        points = cv2.findNonZero(self.canvas[:, :, 3])
+        if points is None:
+            self.bounds = None
+            return
+        x, y, w, h = cv2.boundingRect(points)
+        self.bounds = (x, y, x + w, y + h)
 
     def render(self, frame):
         if frame.shape[:2] != (self.height, self.width):
-            old_w, old_h = self.width, self.height
             self.height, self.width = frame.shape[:2]
             self.canvas = cv2.resize(self.canvas, (self.width, self.height),
                                      interpolation=cv2.INTER_NEAREST)
-            if self.dirty is not None:
-                sx = self.width / max(1, old_w)
-                sy = self.height / max(1, old_h)
-                x1, y1, x2, y2 = self.dirty
-                self.dirty = (int(x1 * sx), int(y1 * sy),
-                              int(x2 * sx), int(y2 * sy))
-        if self.dirty is None:
+            self.bounds_need_refresh = True
+        if self.bounds_need_refresh:
+            self._refresh_bounds()
+        if self.bounds is None:
             return frame
 
-        # Blend only the bounding box of pixels with actual strokes.
-        x1 = max(0, self.dirty[0])
-        y1 = max(0, self.dirty[1])
-        x2 = min(self.width, self.dirty[2])
-        y2 = min(self.height, self.dirty[3])
+        # Blend only the box that contains paint.
+        x1 = max(0, self.bounds[0])
+        y1 = max(0, self.bounds[1])
+        x2 = min(self.width, self.bounds[2])
+        y2 = min(self.height, self.bounds[3])
         if x1 >= x2 or y1 >= y2:
             return frame
 

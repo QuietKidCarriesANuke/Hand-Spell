@@ -79,8 +79,10 @@ MAGIC_SIGNS = [
     ("PINCH", "ARCANE ORB", (255, 120, 235)),
 ]
 MAGIC_SIGN_HOLD = 0.22       # seconds a sign must stay up to cast
+MAGIC_SIGN_GRACE = 0.15      # short sign dropout that keeps the charge
 MAGIC_CAST_COOLDOWN = 0.30   # minimum time between two casts
-MAGIC_FLASH_TIME = 1.1
+MAGIC_FLASH_TIME = 1.0
+MAGIC_FLASH_Y = 150          # above the hand, so the spell stays visible
 MAGIC_RING_RADIUS = 34
 
 drawing = DrawingEngine(WIDTH, HEIGHT)
@@ -221,10 +223,6 @@ def finger_states(hand, world=None):
         reach_pip = _distance3(wrist, points[pip])
         reach_tip = _distance3(wrist, points[tip])
         states[name] = reach_tip > reach_pip * 1.08
-    # The thumb tip moves far from the pinky base when the thumb opens.
-    thumb_tip = _distance3(points[4], points[17])
-    thumb_ip = _distance3(points[3], points[17])
-    states["thumb"] = thumb_tip > thumb_ip * 1.05
     return states
 
 
@@ -247,13 +245,16 @@ def is_fist(hand, world=None):
     return fist_from_fingers(finger_states(hand, world))
 
 
-def is_two_finger_slider_pose(hand, world=None):
-    """Index and middle extended together; ring and pinky folded."""
-    fingers = finger_states(hand, world)
+def slider_pose_from_fingers(hand, fingers):
     if not (fingers["index"] and fingers["middle"]
             and not fingers["ring"] and not fingers["pinky"]):
         return False
     return normalized_distance(hand[8], hand[12]) < 0.095
+
+
+def is_two_finger_slider_pose(hand, world=None):
+    """Index and middle extended together; ring and pinky folded."""
+    return slider_pose_from_fingers(hand, finger_states(hand, world))
 
 
 def detect_magic_sign(fingers, pinching):
@@ -290,6 +291,49 @@ def magic_sign_info(sign):
         if name == sign:
             return spell, color
     return "", (160, 165, 180)
+
+
+class SpellCaster:
+    """Turns a held hand sign into one spell cast.
+
+    A sign must stay up for MAGIC_SIGN_HOLD seconds. A dropout shorter than
+    MAGIC_SIGN_GRACE keeps the charge. The same sign cannot cast again until
+    it is released or another sign takes its place.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.sign = None
+        self.since = 0.0
+        self.last_seen = None
+        self.latch = None
+        self.last_cast = -10.0
+        self.charge = 0.0
+
+    def update(self, sign, now):
+        """Return the spell name on a cast, else None."""
+        if sign is None:
+            if (self.sign is not None and self.last_seen is not None
+                    and now - self.last_seen > MAGIC_SIGN_GRACE):
+                self.sign = None
+                self.latch = None
+                self.charge = 0.0
+            return None
+        self.last_seen = now
+        if sign != self.sign:
+            # New sign: start the charge again and drop the old latch.
+            self.sign = sign
+            self.since = now
+            self.latch = None
+        self.charge = min(1.0, (now - self.since) / MAGIC_SIGN_HOLD)
+        if (self.charge >= 1.0 and self.latch != sign
+                and now - self.last_cast >= MAGIC_CAST_COOLDOWN):
+            self.latch = sign
+            self.last_cast = now
+            return magic_sign_info(sign)[0]
+        return None
 
 
 def palm_center(hand, width, height):
@@ -480,12 +524,12 @@ def draw_geometry_hud(frame, geometry_level, pending, now, flash_text, flash_unt
                          GEOMETRY_FLASH_TIME, (40, 200, 255))
 
 
-def draw_spell_flash(frame, text, now, until, duration, color):
+def draw_spell_flash(frame, text, now, until, duration, color, y=GEO_FLASH_Y):
     """Big centered text with two expanding rings, used for mode messages."""
     progress = 1.0 - (until - now) / duration
     remaining = 1.0 - progress
     ring_color = _fade_color(color, remaining)
-    center = (frame.shape[1] // 2, GEO_FLASH_Y - 12)
+    center = (frame.shape[1] // 2, y - 12)
     for ring in range(2):
         radius = int(24 + (progress + ring * 0.25) * 90)
         cv2.circle(frame, center, radius, ring_color, 2, cv2.LINE_AA)
@@ -493,9 +537,9 @@ def draw_spell_flash(frame, text, now, until, duration, color):
     text_color = _fade_color(color, pulse + 0.2)
     text_w = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 0.9, 2)[0][0]
     tx = (frame.shape[1] - text_w) // 2
-    cv2.putText(frame, text, (tx + 2, GEO_FLASH_Y + 2),
+    cv2.putText(frame, text, (tx + 2, y + 2),
                 cv2.FONT_HERSHEY_DUPLEX, 0.9, (10, 10, 20), 5, cv2.LINE_AA)
-    cv2.putText(frame, text, (tx, GEO_FLASH_Y),
+    cv2.putText(frame, text, (tx, y),
                 cv2.FONT_HERSHEY_DUPLEX, 0.9, text_color, 2, cv2.LINE_AA)
 
 
@@ -505,7 +549,8 @@ def _fade_color(color, factor):
             int(color[2] * factor))
 
 
-def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until):
+def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until,
+                   flash_color=(235, 120, 255)):
     """Compact glass panel with the five signs and cast progress."""
     x1, y1, x2, y2 = 14, 12, 306, 76
     blend_panel(frame, (x1, y1), (x2, y2))
@@ -554,7 +599,7 @@ def draw_magic_hud(frame, active_sign, charge, now, flash_text, flash_until):
 
     if flash_text and now < flash_until:
         draw_spell_flash(frame, flash_text, now, flash_until,
-                         MAGIC_FLASH_TIME, (235, 120, 255))
+                         MAGIC_FLASH_TIME, flash_color, MAGIC_FLASH_Y)
 
 
 def sort_polygon_points(points):
@@ -630,12 +675,8 @@ FINGER_CHAINS = (
 )
 
 
-def draw_finger_skeleton(frame, hand):
-    """Thin skeleton with one color per finger."""
-    points = [
-        (int(point.x * frame.shape[1]), int(point.y * frame.shape[0]))
-        for point in hand
-    ]
+def _skeleton_links():
+    links = []
     for connection in mp.tasks.vision.HandLandmarksConnections.HAND_CONNECTIONS:
         a, b = connection.start, connection.end
         color = (120, 100, 40)
@@ -643,6 +684,20 @@ def draw_finger_skeleton(frame, hand):
             if a in members and b in members:
                 color = chain_color
                 break
+        links.append((a, b, color))
+    return links
+
+
+SKELETON_LINKS = _skeleton_links()
+
+
+def draw_finger_skeleton(frame, hand):
+    """Thin skeleton with one color per finger."""
+    points = [
+        (int(point.x * frame.shape[1]), int(point.y * frame.shape[0]))
+        for point in hand
+    ]
+    for a, b, color in SKELETON_LINKS:
         cv2.line(frame, points[a], points[b], color, 1, cv2.LINE_AA)
     for index in (4, 8, 12, 16, 20):
         cv2.circle(frame, points[index], 2, (230, 230, 230), -1, cv2.LINE_AA)
@@ -912,16 +967,15 @@ def main():
     geo_flash_text = ""
     geo_flash_until = 0.0
     smoother = PointSmoother()
-    # Magic mode signs and active spell effects.
+    # Magic mode: signs and active spell effects.
     magic_engine = MagicEngine()
-    magic_candidate = None
-    magic_candidate_since = 0.0
-    magic_latch = None
-    magic_last_cast = 0.0
+    caster = SpellCaster()
     magic_sign = None
+    magic_origin = None
     magic_charge = 0.0
     magic_flash_text = ""
     magic_flash_until = 0.0
+    magic_flash_color = (235, 120, 255)
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -972,7 +1026,7 @@ def main():
                         "index_pointing": index_pointing_from_fingers(fingers),
                         "pinch_point": pinch_position(hand, width, height),
                         "index_tip": index_tip_position(hand, width, height),
-                        "slider_pose": is_two_finger_slider_pose(hand, world),
+                        "slider_pose": slider_pose_from_fingers(hand, fingers),
                         "slider_point": two_finger_midpoint(hand, width, height),
                     })
 
@@ -1040,11 +1094,9 @@ def main():
                     smoother.clear()
                     fist_tracker.reset()
                     magic_engine.reset()
-                    magic_candidate = None
-                    magic_candidate_since = 0.0
-                    magic_latch = None
-                    magic_last_cast = 0.0
+                    caster.reset()
                     magic_sign = None
+                    magic_origin = None
                     magic_charge = 0.0
                     magic_flash_text = ""
                     magic_flash_until = 0.0
@@ -1241,65 +1293,78 @@ def main():
 
                 # ---------------- MAGIC MODE ----------------
                 else:
-                    magic_sign = None
-                    magic_origin = None
+                    candidates = []
                     for hand_slot, hand_data in enumerate(hand_states):
                         hand = hand_data["landmarks"]
                         draw_finger_skeleton(frame, hand)
                         sign = detect_magic_sign(
                             hand_data["fingers"], hand_data["pinching"]
                         )
-                        if sign is None or magic_sign is not None:
+                        if sign is None:
                             continue
-                        magic_sign = sign
                         if sign == "PINCH":
                             raw_origin = hand_data["pinch_point"]
                         else:
                             raw_origin = palm_center(hand, width, height)
-                        magic_origin = smoother.smooth(
-                            ("magic", hand_slot), raw_origin
+                        candidates.append((
+                            sign,
+                            smoother.smooth(("magic", hand_slot), raw_origin),
+                        ))
+
+                    # Keep the sign that is already charging when two hands
+                    # show different signs, so the cast does not flicker.
+                    chosen = None
+                    if caster.sign is not None:
+                        chosen = next(
+                            (item for item in candidates
+                             if item[0] == caster.sign), None
                         )
+                    if chosen is None and candidates:
+                        chosen = candidates[0]
+                    if chosen is not None:
+                        magic_origin = chosen[1]
 
-                    # A sign must stay up for MAGIC_SIGN_HOLD seconds to cast.
-                    if magic_sign != magic_candidate:
-                        magic_candidate = magic_sign
-                        magic_candidate_since = now_fist
-                    if magic_sign is None or (
-                        magic_latch is not None and magic_latch != magic_sign
-                    ):
-                        magic_latch = None
+                    spell = caster.update(
+                        chosen[0] if chosen else None, now_fist
+                    )
+                    magic_sign = caster.sign
+                    magic_charge = caster.charge
+                    if spell is not None and magic_origin is not None:
+                        magic_engine.cast(spell, magic_origin, now_fist)
+                        _, magic_flash_color = magic_sign_info(magic_sign)
+                        magic_flash_text = spell
+                        magic_flash_until = now_fist + MAGIC_FLASH_TIME
+                        print("SPELL:", spell)
 
-                    magic_charge = 0.0
                     if magic_sign is not None and magic_origin is not None:
-                        charge = min(
-                            1.0,
-                            (now_fist - magic_candidate_since) / MAGIC_SIGN_HOLD,
+                        _, sign_color = magic_sign_info(magic_sign)
+                        charged = caster.latch == magic_sign
+                        ring = sign_color if charged else _fade_color(
+                            sign_color, 0.4
                         )
-                        magic_charge = charge
-                        spell, sign_color = magic_sign_info(magic_sign)
-                        if (charge >= 1.0 and magic_latch != magic_sign
-                                and now_fist - magic_last_cast
-                                >= MAGIC_CAST_COOLDOWN):
-                            magic_engine.cast(spell, magic_origin, now_fist)
-                            magic_latch = magic_sign
-                            magic_last_cast = now_fist
-                            magic_flash_text = spell
-                            magic_flash_until = now_fist + MAGIC_FLASH_TIME
-                            print("SPELL:", spell)
-                        charged = magic_latch == magic_sign
-                        ring = sign_color if charged else tuple(
-                            int(c * 0.35) for c in sign_color
-                        )
-                        cv2.circle(frame, magic_origin, MAGIC_RING_RADIUS,
-                                   ring, 1, cv2.LINE_AA)
-                        arc_ratio = 1.0 if charged else charge
+                        radius = MAGIC_RING_RADIUS
+                        cv2.circle(frame, magic_origin, radius + 4,
+                                   _fade_color(sign_color, 0.25), 1,
+                                   cv2.LINE_AA)
+                        arc_ratio = 1.0 if charged else magic_charge
                         if arc_ratio > 0.0:
                             cv2.ellipse(
-                                frame, magic_origin,
-                                (MAGIC_RING_RADIUS, MAGIC_RING_RADIUS), 0,
-                                -90, -90 + int(360 * arc_ratio), ring, 2,
+                                frame, magic_origin, (radius, radius), 0,
+                                -90, -90 + int(360 * arc_ratio), ring, 3,
                                 cv2.LINE_AA,
                             )
+                        # Small orbiting sparks show that the charge is alive.
+                        for dot in range(3):
+                            angle = (now_fist * (5.0 if charged else 2.5)
+                                     + dot * math.tau / 3)
+                            dot_point = (
+                                int(magic_origin[0]
+                                    + math.cos(angle) * radius),
+                                int(magic_origin[1]
+                                    + math.sin(angle) * radius),
+                            )
+                            cv2.circle(frame, dot_point, 3, ring, -1,
+                                       cv2.LINE_AA)
                     magic_engine.render(frame, now_fist)
 
                 # ---------------- INTERFACE ----------------
@@ -1377,7 +1442,8 @@ def main():
                         else ""
                     )
                     draw_magic_hud(frame, magic_sign, magic_charge, now_fist,
-                                   flash, magic_flash_until)
+                                   flash, magic_flash_until,
+                                   magic_flash_color)
                 for hand_data in hand_states:
                     if hand_data["index_pointing"]:
                         cv2.circle(frame, hand_data["index_tip"],

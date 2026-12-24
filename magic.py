@@ -5,7 +5,8 @@ import cv2
 import numpy as np
 
 # Spell animations for MAGIC mode. Every effect is a pure function of time,
-# so the drawing stays smooth and needs no per-particle state.
+# so the drawing stays smooth and needs no per-particle state. Particle tables
+# are made once at cast time to keep the frame loop cheap.
 SPELL_DURATIONS = {
     "FIREBALL": 1.0,
     "SHIELD": 1.5,
@@ -60,11 +61,57 @@ def _shade_polygon(frame, points, color, alpha):
     ).astype(np.uint8)
 
 
-def _render_fireball(frame, origin, t, elapsed, seed, now):
-    ox, oy = origin
+def _make_parts(spell, seed):
+    """Random particle tables, built once when the spell is cast."""
     rng = random.Random(seed)
+    if spell == "FIREBALL":
+        return {
+            "sparks": [
+                (rng.uniform(0.0, math.tau), rng.uniform(70.0, 190.0),
+                 rng.choice((2, 3, 4)))
+                for _ in range(26)
+            ],
+        }
+    if spell == "FROST":
+        return {
+            "specks": [
+                (rng.uniform(0.0, math.tau), rng.uniform(30.0, 80.0),
+                 rng.choice((1, 2, 2)), rng.uniform(0.0, math.tau))
+                for _ in range(18)
+            ],
+        }
+    if spell == "ARCANE ORB":
+        return {
+            "sparkles": [
+                (rng.uniform(0.0, math.tau), rng.uniform(34.0, 70.0),
+                 rng.uniform(3.0, 6.0))
+                for _ in range(6)
+            ],
+        }
+    return {}
+
+
+def _render_fireball(frame, origin, t, elapsed, seed, now, parts):
+    ox, oy = origin
     heat = 1.0 - t
     burst = 190.0 * _ease_out(min(1.0, t / 0.45))
+
+    # Short starburst right after the cast.
+    if t < 0.3:
+        ray_t = t / 0.3
+        ray_color = _fade((0, 200, 255), 1.0 - ray_t)
+        for ray in range(10):
+            angle = seed * 0.7 + ray * math.tau / 10
+            inner = 18.0 + 70.0 * _ease_out(ray_t)
+            outer = inner + 30.0 * (1.0 - ray_t) + 8.0
+            cv2.line(
+                frame,
+                (int(ox + math.cos(angle) * inner),
+                 int(oy + math.sin(angle) * inner)),
+                (int(ox + math.cos(angle) * outer),
+                 int(oy + math.sin(angle) * outer)),
+                ray_color, 3, cv2.LINE_AA,
+            )
 
     # Shockwave rings: orange, then deep red.
     for ring in range(2):
@@ -75,22 +122,20 @@ def _render_fireball(frame, origin, t, elapsed, seed, now):
                    3 if ring == 0 else 2, cv2.LINE_AA)
 
     # Sparks fly out, cool down and fall with gravity.
-    for _ in range(26):
-        angle = rng.uniform(0.0, math.tau)
-        speed = rng.uniform(70.0, 190.0)
-        size = rng.choice((2, 3, 4))
-        travel = _ease_out(min(1.0, t / 0.6))
+    travel = _ease_out(min(1.0, t / 0.6))
+    if t < 0.35:
+        spark_color = (0, 220, 255)
+    elif t < 0.7:
+        spark_color = (0, 120, 255)
+    else:
+        spark_color = (0, 40, 210)
+    spark_color = _fade(spark_color, min(1.0, heat * 1.4))
+    for angle, speed, size in parts["sparks"]:
         x = ox + math.cos(angle) * speed * travel
         y = oy + math.sin(angle) * speed * travel + 210.0 * t * t
-        if t < 0.35:
-            color = (0, 220, 255)
-        elif t < 0.7:
-            color = (0, 120, 255)
-        else:
-            color = (0, 40, 210)
         cv2.circle(frame, (int(x), int(y)),
-                   max(1, int(size * heat + 1)),
-                   _fade(color, min(1.0, heat * 1.4)), -1, cv2.LINE_AA)
+                   max(1, int(size * heat + 1)), spark_color, -1,
+                   cv2.LINE_AA)
 
     # Flickering fire core.
     core = int(30 * heat ** 0.7)
@@ -105,7 +150,7 @@ def _render_fireball(frame, origin, t, elapsed, seed, now):
                    -1, cv2.LINE_AA)
 
 
-def _render_shield(frame, origin, t, elapsed, seed, now):
+def _render_shield(frame, origin, t, elapsed, seed, now, parts):
     ox, oy = origin
     envelope = min(1.0, t * 8.0)
     fade_out = 1.0 if t < 0.7 else max(0.0, (1.0 - t) / 0.3)
@@ -122,11 +167,11 @@ def _render_shield(frame, origin, t, elapsed, seed, now):
                                            -now * 0.9), light, 0.10 * alpha)
 
     # Rotating hexagon outlines and node points.
-    for sides, spin, scale, color, thick in (
-        (6, 0.6, 1.0, green, 3),
-        (6, -0.9, 0.62, light, 2),
+    for spin, scale, color, thick in (
+        (0.6, 1.0, green, 3),
+        (-0.9, 0.62, light, 2),
     ):
-        points = _polygon_points(origin, radius * scale, sides, now * spin)
+        points = _polygon_points(origin, radius * scale, 6, now * spin)
         faded = _fade(color, alpha)
         glow = _fade(color, alpha * 0.3)
         for index in range(len(points)):
@@ -139,12 +184,11 @@ def _render_shield(frame, origin, t, elapsed, seed, now):
 
     # Three orbiting arcs outside the barrier.
     arc_color = _fade(light, alpha * 0.85)
+    arc_radius = (int(radius * 1.16), int(radius * 1.16))
     for arc in range(3):
         start = (now * 90.0 + arc * 120.0) % 360.0
-        cv2.ellipse(frame, (ox, oy), (int(radius * 1.16),
-                                       int(radius * 1.16)),
-                    arc * 60.0, start, start + 64.0, arc_color, 2,
-                    cv2.LINE_AA)
+        cv2.ellipse(frame, origin, arc_radius, arc * 60.0, start,
+                    start + 64.0, arc_color, 2, cv2.LINE_AA)
 
     # Bright core in the palm.
     core = int(10 * alpha)
@@ -167,7 +211,7 @@ def _draw_bolt(frame, points, strength, width=3):
                      thickness, cv2.LINE_AA)
 
 
-def _render_lightning(frame, origin, t, elapsed, seed, now):
+def _render_lightning(frame, origin, t, elapsed, seed, now, parts):
     ox, oy = origin
     # New random seed every 1/30 s makes the bolt flicker like a real strike.
     rng = random.Random(seed * 31 + int(now * 30.0))
@@ -198,8 +242,11 @@ def _render_lightning(frame, origin, t, elapsed, seed, now):
             ))
         _draw_bolt(frame, branch, strength * 0.7, 2)
 
-    # Impact star at the hand.
+    # Impact ring and star at the hand.
     if strength > 0.05:
+        cv2.circle(frame, (ox, oy), int(10 + 46 * t),
+                   _fade((255, 220, 140), strength * (1.0 - t)), 2,
+                   cv2.LINE_AA)
         for ray in range(8):
             angle = ray * math.tau / 8 + rng.uniform(-0.15, 0.15)
             length = rng.uniform(18.0, 34.0)
@@ -211,9 +258,8 @@ def _render_lightning(frame, origin, t, elapsed, seed, now):
                    _fade((255, 255, 255), strength), -1, cv2.LINE_AA)
 
 
-def _render_frost(frame, origin, t, elapsed, seed, now):
+def _render_frost(frame, origin, t, elapsed, seed, now, parts):
     ox, oy = origin
-    rng = random.Random(seed)
     fade_out = 1.0 if t < 0.72 else max(0.0, (1.0 - t) / 0.28)
     grow = _ease_out(min(1.0, t / 0.3))
     ice = (255, 215, 100)
@@ -250,20 +296,18 @@ def _render_frost(frame, origin, t, elapsed, seed, now):
     cv2.circle(frame, origin, ring_radius, _fade(ice, fade_out * 0.8),
                2, cv2.LINE_AA)
 
-    # Drifting snow specks.
-    for _ in range(18):
-        angle = rng.uniform(0.0, math.tau)
-        speed = rng.uniform(30.0, 80.0)
-        size = rng.choice((1, 2, 2))
-        x = ox + math.cos(angle) * speed * t + math.sin(now * 2.0 + angle) * 4
+    # Drifting, twinkling snow specks.
+    for angle, speed, size, phase in parts["specks"]:
+        x = ox + math.cos(angle) * speed * t + math.sin(now * 2.0 + phase) * 4
         y = oy + math.sin(angle) * speed * t - 18.0 * t
+        twinkle = 0.65 + 0.35 * math.sin(now * 5.0 + phase)
         cv2.circle(frame, (int(x), int(y)), size,
-                   _fade(light, fade_out * (1.0 - t * 0.5)), -1, cv2.LINE_AA)
+                   _fade(light, fade_out * twinkle * (1.0 - t * 0.4)),
+                   -1, cv2.LINE_AA)
 
 
-def _render_arcane_orb(frame, origin, t, elapsed, seed, now):
+def _render_arcane_orb(frame, origin, t, elapsed, seed, now, parts):
     ox, oy = origin
-    rng = random.Random(seed)
     fade_out = 1.0 if t < 0.75 else max(0.0, (1.0 - t) / 0.25)
     grow = _ease_out(min(1.0, t / 0.35))
     violet = (255, 110, 235)
@@ -300,18 +344,19 @@ def _render_arcane_orb(frame, origin, t, elapsed, seed, now):
                2, cv2.LINE_AA)
 
     # Four-point sparkles around the orb.
-    for _ in range(6):
-        angle = rng.uniform(0.0, math.tau) + now * 0.4
-        dist = rng.uniform(34.0, 70.0) * grow
-        sx = ox + math.cos(angle) * dist
-        sy = oy + math.sin(angle) * dist
-        size = rng.uniform(3.0, 6.0) * fade_out
+    sparkle_color = _fade(pink, fade_out)
+    for angle, dist, size in parts["sparkles"]:
+        spin = angle + now * 0.4
+        sx = ox + math.cos(spin) * dist * grow
+        sy = oy + math.sin(spin) * dist * grow
+        size = size * fade_out
         if size > 0.5:
-            color = _fade(pink, fade_out)
             cv2.line(frame, (int(sx - size), int(sy)),
-                     (int(sx + size), int(sy)), color, 1, cv2.LINE_AA)
+                     (int(sx + size), int(sy)), sparkle_color, 1,
+                     cv2.LINE_AA)
             cv2.line(frame, (int(sx), int(sy - size)),
-                     (int(sx), int(sy + size)), color, 1, cv2.LINE_AA)
+                     (int(sx), int(sy + size)), sparkle_color, 1,
+                     cv2.LINE_AA)
 
 
 _RENDERERS = {
@@ -336,14 +381,16 @@ class MagicEngine:
     def cast(self, spell, origin, now):
         if spell not in SPELL_DURATIONS:
             return False
+        seed = self._next_seed
+        self._next_seed += 1
         self.effects.append({
             "spell": spell,
             "origin": (int(origin[0]), int(origin[1])),
             "start": now,
             "duration": SPELL_DURATIONS[spell],
-            "seed": self._next_seed,
+            "seed": seed,
+            "parts": _make_parts(spell, seed),
         })
-        self._next_seed += 1
         return True
 
     def render(self, frame, now):
@@ -356,6 +403,6 @@ class MagicEngine:
             progress = elapsed / effect["duration"]
             _RENDERERS[effect["spell"]](
                 frame, effect["origin"], progress, elapsed,
-                effect["seed"], now,
+                effect["seed"], now, effect["parts"],
             )
         self.effects = alive

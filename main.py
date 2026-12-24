@@ -12,7 +12,9 @@ from drawing import DrawingEngine
 # ==========================================
 # HANDSPELL CONFIGURATION
 # ==========================================
-WIDTH, HEIGHT = 960, 720
+WIDTH, HEIGHT = 640, 480
+# The preview window stays larger than the processed frame (see resizeWindow).
+PREVIEW_WIDTH, PREVIEW_HEIGHT = 1100, 825
 PINCH_THRESHOLD = 35
 FIST_CONFIRM_FRAMES = 5
 CAMERA_INDEX = 0
@@ -267,6 +269,8 @@ def open_camera():
         )
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+    # Keep only the newest frame in the camera queue to reduce latency.
+    camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return camera
 
 
@@ -289,7 +293,7 @@ def main():
 
     camera = open_camera()
     cv2.namedWindow("HANDSPELL", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("HANDSPELL", 1100, 825)
+    cv2.resizeWindow("HANDSPELL", PREVIEW_WIDTH, PREVIEW_HEIGHT)
     print("HANDSPELL READY")
     print("FREE DRAW: Pinch and move to draw or erase.")
     print("INDEX POINT: Select ERASE/COLOR. INDEX + MIDDLE touching: slide across top bar.")

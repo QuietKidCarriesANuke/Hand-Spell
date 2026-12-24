@@ -1,6 +1,7 @@
 import math
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -21,10 +22,13 @@ PINCH_MIN_PIXELS = 12
 FIST_CONFIRM_FRAMES = 5
 CLEAR_FISTS_NEEDED = 2
 CLEAR_FIST_WINDOW = 2.5
-# A closed fist swung sideways undoes (left) or redoes (right).
-SWING_DISTANCE = 85
-SWING_TIME_WINDOW = 0.8
-SWING_STILL_RADIUS = 30
+# A closed fist moved sideways undoes (left) or redoes (right).
+SWING_DISTANCE = 90        # pixels sideways
+SWING_TIME_WINDOW = 0.45   # ...within this many seconds
+SWING_COOLDOWN = 0.5       # ignore all fist motion after a swing
+SWING_STILL_SPAN = 0.30    # window for the still-fist hold check
+SWING_STILL_RANGE = 22     # max sideways spread in that window = still fist
+FIST_GAP_GRACE = 0.15      # keep fist state across short detection gaps
 CAMERA_INDEX = 0
 
 FREE_DRAW = 0
@@ -418,6 +422,70 @@ def open_camera():
     return CameraReader(camera)
 
 
+class FistTracker:
+    """Follow one closed fist over time.
+
+    update(fist_x, now) returns:
+      "undo" / "redo": the fist swung left / right
+      "hold": the fist is still and can count for the clear gesture
+      None: no usable fist, cooldown, or movement
+    """
+
+    def __init__(self):
+        self.samples = deque()   # (time, x) while a fist is visible
+        self.last_seen = None
+        self.cooldown_until = 0.0
+        self.must_open = False   # after a swing, clear needs an open hand
+
+    def reset(self):
+        self.samples.clear()
+        self.last_seen = None
+        self.cooldown_until = 0.0
+        self.must_open = False
+
+    def _lose_fist(self):
+        # Fist gone: drop swing samples and unlock holds, but keep the cooldown
+        # timer. The cooldown must always last SWING_COOLDOWN seconds.
+        self.samples.clear()
+        self.last_seen = None
+        self.must_open = False
+
+    def update(self, fist_x, now):
+        if fist_x is None:
+            # Keep state across very short gaps (motion blur can drop a frame).
+            if self.last_seen is not None and now - self.last_seen > FIST_GAP_GRACE:
+                self._lose_fist()
+            return None
+
+        if self.last_seen is not None and now - self.last_seen > FIST_GAP_GRACE:
+            self._lose_fist()
+        self.last_seen = now
+
+        if now < self.cooldown_until:
+            self.samples.clear()
+            return None
+
+        self.samples.append((now, fist_x))
+        while now - self.samples[0][0] > SWING_TIME_WINDOW:
+            self.samples.popleft()
+
+        # Swing = moved SWING_DISTANCE sideways within SWING_TIME_WINDOW.
+        dx = fist_x - self.samples[0][1]
+        if abs(dx) >= SWING_DISTANCE:
+            self.samples.clear()
+            self.cooldown_until = now + SWING_COOLDOWN
+            self.must_open = True
+            return "undo" if dx < 0 else "redo"
+
+        if self.must_open:
+            return None
+        return "hold" if self._is_still(now) else None
+
+    def _is_still(self, now):
+        recent = [x for t, x in self.samples if now - t <= SWING_STILL_SPAN]
+        return max(recent) - min(recent) < SWING_STILL_RANGE
+
+
 def main():
     global mode
     if not MODEL_PATH.exists():
@@ -454,10 +522,7 @@ def main():
     clear_was_active = False
     clear_fists_done = 0
     last_clear_fist_time = 0.0
-    # (x, time) of the fist when it started its current swing or hold.
-    single_fist_x_start = None
-    # After a swing, the fist must open before it can count for clearing.
-    swing_blocked = False
+    fist_tracker = FistTracker()
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -561,6 +626,7 @@ def main():
                     clear_frames = 0
                     clear_was_active = False
                     clear_fists_done = 0
+                    fist_tracker.reset()
                     print("MODE:", "GEOMETRY" if mode == GEOMETRY else "FREE DRAW")
                     fist_was_active = True
                 if not both_fists:
@@ -580,37 +646,18 @@ def main():
                     # Middle finger base is a stable point on a closed fist.
                     fist_x = int(fist_hand["landmarks"][9].x * width)
 
-                if fist_x is None:
-                    single_fist_x_start = None
-                    swing_blocked = False
-                else:
-                    if (
-                        single_fist_x_start is None
-                        or now_fist - single_fist_x_start[1] > SWING_TIME_WINDOW
-                    ):
-                        single_fist_x_start = (fist_x, now_fist)
-                    dx = fist_x - single_fist_x_start[0]
-                    if (
-                        not swing_blocked
-                        and abs(dx) >= SWING_DISTANCE
-                        and now_fist - single_fist_x_start[1] <= SWING_TIME_WINDOW
-                    ):
-                        # Left swing = undo, right swing = redo. One per fist hold.
-                        if dx < 0:
-                            print("UNDO" if drawing.undo() else "UNDO: NOTHING TO UNDO")
-                        else:
-                            print("REDO" if drawing.redo() else "REDO: NOTHING TO REDO")
-                        single_fist_x_start = (fist_x, now_fist)
-                        swing_blocked = True
+                fist_event = fist_tracker.update(fist_x, now_fist)
+                # Left swing = undo, right swing = redo. The tracker ignores all
+                # other fist motion for SWING_COOLDOWN seconds after a swing.
+                if fist_event == "undo":
+                    print("UNDO" if drawing.undo() else "UNDO: NOTHING TO UNDO")
+                elif fist_event == "redo":
+                    print("REDO" if drawing.redo() else "REDO: NOTHING TO REDO")
+                if fist_event in ("undo", "redo"):
+                    # A swinging fist is not a clear fist: drop any pending count.
+                    clear_fists_done = 0
 
-                # A swinging or displaced fist is not a still fist hold.
-                fist_moved = (
-                    single_fist
-                    and single_fist_x_start is not None
-                    and abs(fist_x - single_fist_x_start[0]) >= SWING_STILL_RADIUS
-                )
-                holding_fist = single_fist and not swing_blocked and not fist_moved
-                if mode == FREE_DRAW and holding_fist:
+                if mode == FREE_DRAW and fist_event == "hold":
                     clear_frames += 1
                 else:
                     clear_frames = 0

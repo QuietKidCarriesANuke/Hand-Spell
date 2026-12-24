@@ -132,6 +132,9 @@ class DrawingEngine:
         self._stroke_open = False
 
     def clear(self):
+        # Only store an undo step when there is paint to bring back.
+        if self.bounds_need_refresh:
+            self._refresh_bounds()
         if self.bounds is not None:
             self._push_undo()
         self.canvas[:] = 0

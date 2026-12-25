@@ -18,49 +18,12 @@ from magic import (
     _ease_out,
     _fade,
     _polygon_points,
+    _shade_circle,
+    _sparkle,
 )
 
 
 # ---------------------------------------------------------------- helpers
-def _sparkle(frame, center, size, color, angle=0.0, thickness=1):
-    """Four-point star sparkle."""
-    if size < 1.0:
-        return
-    cx, cy = center
-    for cross in range(2):
-        direction = angle + cross * math.pi / 2
-        dx = math.cos(direction) * size
-        dy = math.sin(direction) * size
-        cv2.line(
-            frame,
-            (int(cx - dx), int(cy - dy)),
-            (int(cx + dx), int(cy + dy)),
-            color, thickness, cv2.LINE_AA,
-        )
-
-
-def _shade_circle(frame, center, radius, color, alpha):
-    """Translucent tinted circle (clipped to the frame)."""
-    if alpha <= 0.01 or radius <= 0:
-        return
-    height, width = frame.shape[:2]
-    cx, cy = center
-    x1, y1 = max(0, int(cx - radius)), max(0, int(cy - radius))
-    x2 = min(width, int(cx + radius) + 1)
-    y2 = min(height, int(cy + radius) + 1)
-    if x1 >= x2 or y1 >= y2:
-        return
-    mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
-    cv2.circle(mask, (int(cx) - x1, int(cy) - y1), int(radius), 255, -1,
-               cv2.LINE_AA)
-    blend = (mask.astype(np.float32) / 255.0)[..., None] * alpha
-    roi = frame[y1:y2, x1:x2].astype(np.float32)
-    tint = np.array(color, dtype=np.float32)
-    frame[y1:y2, x1:x2] = np.clip(
-        roi * (1.0 - blend) + tint * blend, 0, 255
-    ).astype(np.uint8)
-
-
 def _jagged_bolt_points(start, end, segments, jitter, rng):
     """Polyline from start to end with random side offsets."""
     points = [(start[0], start[1])]
@@ -184,6 +147,10 @@ def _render_inferno_wave(frame, origin, t, elapsed, seed, now, parts, anchors):
                      else (60, 220, 255))
             cv2.circle(frame, (int(fx), int(fy)), radius,
                        _fade(color, fade * 0.9), -1, cv2.LINE_AA)
+    # Heat beam between both hands.
+    cv2.line(frame, a, b, _fade((0, 120, 255), fade * 0.35), 9, cv2.LINE_AA)
+    cv2.line(frame, a, b, _fade((90, 225, 255), fade * 0.85), 2,
+             cv2.LINE_AA)
     # Embers rising and swirling.
     travel = _ease_out(min(1.0, t / 0.6))
     ember_color = _fade((0, 200, 255), fade * (0.9 - 0.4 * t))
@@ -231,6 +198,14 @@ def _render_plasma_storm(frame, origin, t, elapsed, seed, now, parts,
                int(sy + math.sin(angle) * reach))
         arc = _jagged_bolt_points((sx, sy), end, 4, 10, rng)
         _draw_bolt(frame, arc, fade * 0.75, 2)
+    # Plasma beads racing along the beam.
+    beads = len(beam) - 1
+    for bead in range(5):
+        step = (int(now * 18.0) + bead * beads // 5) % beads
+        bx, by = beam[step]
+        _shade_circle(frame, (bx, by), 10, (60, 170, 255), 0.55 * fade)
+        cv2.circle(frame, (bx, by), 3, _fade((255, 250, 235), fade),
+                   -1, cv2.LINE_AA)
     # Pulsing plasma core at the midpoint.
     pulse = 0.8 + 0.2 * math.sin(now * 22.0)
     _shade_circle(frame, origin, int(36 * pulse), (60, 140, 255),
@@ -292,6 +267,8 @@ def _render_meteor_shower(frame, origin, t, elapsed, seed, now, parts,
         tail = 46.0 + 20.0 * size / 8.0
         tail_point = (int(px - vx / length * tail),
                       int(py - vy / length * tail))
+        _shade_circle(frame, (int(px), int(py)), int(14 + size),
+                      (0, 140, 255), 0.35 * fade)
         cv2.line(frame, tail_point, (int(px), int(py)),
                  _fade((0, 140, 255), fade * 0.5), 8, cv2.LINE_AA)
         cv2.line(frame, tail_point, (int(px), int(py)),
@@ -361,6 +338,20 @@ def _render_supernova(frame, origin, t, elapsed, seed, now, parts, anchors):
         twinkle = 0.6 + 0.4 * math.sin(now * 9 + angle)
         _sparkle(frame, (sx, sy), size * fade * twinkle,
                  _fade((255, 245, 210), fade), spin)
+    # Smaller secondary pops around the main blast.
+    for pop in range(3):
+        angle = seed * 1.3 + pop * math.tau / 3 + t * 1.2
+        dist = 60.0 + 70.0 * grow
+        px = int(ox + math.cos(angle) * dist)
+        py = int(oy + math.sin(angle) * dist)
+        pr = int(16 * (1.0 - t) * (0.7 + 0.3 * pop))
+        if pr > 1:
+            cv2.circle(frame, (px, py), pr + 6,
+                       _fade((0, 160, 255), fade * 0.5), 2, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), pr, _fade((60, 225, 255), fade),
+                       -1, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), max(1, pr // 2),
+                       (255, 255, 245), -1, cv2.LINE_AA)
     # Hot core.
     core = int(42 * (1.0 - t) ** 0.55)
     if core > 1:
@@ -440,6 +431,15 @@ def _render_glacier_aegis(frame, origin, t, elapsed, seed, now, parts,
         twinkle = 0.55 + 0.45 * math.sin(now * 6.0 + phase * 8)
         _sparkle(frame, (gx, gy), size * fade * twinkle,
                  _fade(light, fade), spin)
+    # Inner snowflake spokes and an expanding frost ring.
+    for spoke in range(6):
+        angle = -now * 0.9 + spoke * math.tau / 6
+        end = (int(ox + math.cos(angle) * radius * 0.55),
+               int(oy + math.sin(angle) * radius * 0.55))
+        cv2.line(frame, origin, end, _fade(light, fade * 0.55), 2,
+                 cv2.LINE_AA)
+    cv2.circle(frame, origin, int(radius * (1.05 + 0.35 * t)),
+               _fade(light, fade * 0.55 * (1.0 - t)), 2, cv2.LINE_AA)
     # Core gem.
     core = int(16 * grow * fade)
     if core > 1:
@@ -494,8 +494,8 @@ def _render_tesla_dome(frame, origin, t, elapsed, seed, now, parts,
         bolt = _jagged_bolt_points(start, apex, 4, 14, rng)
         bolt += _jagged_bolt_points(apex, end, 4, 14, rng)[1:]
         _draw_bolt(frame, bolt, fade, 2)
-    # One bolt jumps up from the dome.
-    if t < 0.8:
+    # Bolts jump up from the dome.
+    for _ in range(2 if t < 0.8 else 0):
         angle = rng.uniform(-math.pi, 0.0)
         edge = (int(ox + math.cos(angle) * radius),
                 int(oy + math.sin(angle) * radius))
@@ -504,6 +504,8 @@ def _render_tesla_dome(frame, origin, t, elapsed, seed, now, parts,
                   int(edge[1] + math.sin(angle) * reach))
         _draw_bolt(frame, _jagged_bolt_points(edge, target, 6, 16, rng),
                    fade * 0.85, 3)
+    cv2.circle(frame, origin, int(radius * (1.0 + 0.4 * t)),
+               _fade(electric, fade * 0.5 * (1.0 - t)), 2, cv2.LINE_AA)
     # Hand terminals.
     for anchor in (a, b):
         cv2.circle(frame, anchor, 18, _fade(electric, fade * 0.4), 2,
@@ -591,6 +593,13 @@ def _render_astral_gate(frame, origin, t, elapsed, seed, now, parts,
         twinkle = 0.5 + 0.5 * math.sin(now * 8 + phase * 9)
         _sparkle(frame, (sx, sy), size * fade * twinkle,
                  _fade(white, fade), spin)
+    # Expanding portal waves.
+    aspect = ry / rx
+    for wave in range(2):
+        wr = int((rx + 8) * (1.0 + 0.3 * wave + t * 0.55))
+        cv2.ellipse(frame, origin, (wr, int(wr * aspect)), 0, 0, 360,
+                    _fade(pink, fade * (0.45 - wave * 0.18) * (1.0 - t)),
+                    1, cv2.LINE_AA)
     # Bright core.
     pulse = 0.85 + 0.15 * math.sin(now * 10.0)
     _shade_circle(frame, origin, 14 * grow * pulse, white, 0.55 * fade)
@@ -678,6 +687,12 @@ def _render_blizzard_strike(frame, origin, t, elapsed, seed, now, parts,
         twinkle = 0.5 + 0.5 * math.sin(now * 6 + angle)
         cv2.circle(frame, (int(fx), int(fy)), size,
                    _fade(light, fade * twinkle), -1, cv2.LINE_AA)
+    # Snow storm swirl arcs.
+    for swirl in range(3):
+        start = (now * 150.0 + swirl * 120.0) % 360.0
+        cv2.ellipse(frame, origin, (int(30 + 50 * grow), int(18 + 30 * grow)),
+                    swirl * 60.0, start, start + 80.0,
+                    _fade(light, fade * 0.6), 2, cv2.LINE_AA)
     # Icy glow on the hands.
     for anchor in (a, b):
         cv2.circle(frame, anchor, 14, _fade(ice, fade * 0.5), 2,
@@ -744,6 +759,14 @@ def _render_starfall(frame, origin, t, elapsed, seed, now, parts, anchors):
             cv2.circle(frame, (int(target[0]), int(target[1])),
                        int(10 + 30 * _ease_out(burst)),
                        _fade(violet, (1.0 - burst) * fade), 2, cv2.LINE_AA)
+    # Galaxy dust spiraling inside the cosmic ring.
+    for dust in range(12):
+        ratio = dust / 11.0
+        angle = now * 1.6 + ratio * 5.0
+        dr = ratio * (20.0 + 34.0 * grow)
+        cv2.circle(frame, (int(ox + math.cos(angle) * dr),
+                           int(oy + math.sin(angle) * dr * 0.7)), 2,
+                   _fade(gold, fade * 0.8), -1, cv2.LINE_AA)
     # Center starburst growing with the cast.
     _sparkle(frame, origin, (26 + 34 * grow) * fade, _fade(white, fade),
              now * 1.2)
@@ -820,6 +843,19 @@ def _render_frozen_singularity(frame, origin, t, elapsed, seed, now, parts,
                cv2.LINE_AA)
     cv2.circle(frame, origin, max(2, int(core_r * 0.35)),
                _fade((235, 245, 255), fade * 0.7), -1, cv2.LINE_AA)
+    # Expanding frost halo and orbiting ice dots.
+    for layer in range(2):
+        halo = int((core_r * 2.2 + 40.0 * t) * (1.0 + layer * 0.35))
+        cv2.circle(frame, origin, halo,
+                   _fade(ice if layer == 0 else violet,
+                         fade * 0.55 * (1.0 - t) * (1.0 - layer * 0.4)),
+                   1, cv2.LINE_AA)
+    for dot in range(8):
+        angle = now * 3.0 + dot * math.tau / 8
+        point = (int(ox + math.cos(angle) * core_r * 2.0),
+                 int(oy + math.sin(angle) * core_r * 2.0 * 0.5))
+        cv2.circle(frame, point, 2, _fade(light, fade * 0.9), -1,
+                   cv2.LINE_AA)
     # Energy tether from both hands to the singularity.
     for anchor in (a, b):
         cv2.line(frame, anchor, origin, _fade(violet, fade * 0.35), 2,

@@ -64,6 +64,10 @@ HAND_DETECTION_CONFIDENCE = 0.45
 HAND_PRESENCE_CONFIDENCE = 0.45
 HAND_TRACKING_CONFIDENCE = 0.55
 CAMERA_INDEX = 0
+# Virtual camera: send the HANDSPELL picture to video calls.
+# Needs the pyvirtualcam package and the OBS Virtual Camera driver.
+VIRTUAL_CAMERA_ENABLED = True
+VIRTUAL_CAMERA_FPS = 30
 
 FREE_DRAW = 0
 GEOMETRY = 1
@@ -80,13 +84,13 @@ MAGIC_SIGNS = [
 ]
 MAGIC_SIGN_HOLD = 0.22       # seconds a sign must stay up to cast
 MAGIC_SIGN_GRACE = 0.15      # short sign dropout that keeps the charge
-MAGIC_CAST_COOLDOWN = 0.30   # minimum time between two casts
+MAGIC_CAST_COOLDOWN = 1.0    # one full second before the next spell
 MAGIC_FLASH_TIME = 1.0
 MAGIC_FLASH_Y = 150          # above the hand, so the spell stays visible
 MAGIC_RING_RADIUS = 34
 # Two hands with two different signs cast one stronger combo spell.
 MAGIC_COMBO_HOLD = 0.30
-MAGIC_COMBO_COOLDOWN = 0.55
+MAGIC_COMBO_COOLDOWN = 1.0
 COMBO_FLASH_TIME = 1.4
 COMBO_SPELLS = {
     "FIST+PALM": ("INFERNO WAVE", (0, 115, 255)),
@@ -369,6 +373,9 @@ class SpellCaster:
             return self.spell_lookup(sign)
         return None
 
+    def cooldown_left(self, now):
+        return max(0.0, self.cooldown - (now - self.last_cast))
+
 
 def palm_center(hand, width, height):
     ids = (0, 5, 9, 13, 17)
@@ -628,7 +635,7 @@ def draw_combo_link(frame, anchors, color, charge, charged, now):
 def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
                    flash_color=(235, 120, 255), combo_name="",
                    combo_color=(255, 210, 120),
-                   flash_duration=MAGIC_FLASH_TIME):
+                   flash_duration=MAGIC_FLASH_TIME, cooldown=0.0):
     """Compact glass panel with the five signs and cast progress."""
     active = set(active_signs)
     x1, y1, x2, y2 = 14, 12, 306, 76
@@ -643,6 +650,8 @@ def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
         hint, hint_color = f"COMBO: {combo_name}", combo_color
     elif active_signs:
         hint, hint_color = magic_sign_info(next(iter(active_signs)))
+    elif cooldown > 0.0:
+        hint, hint_color = "RECHARGING", (90, 180, 255)
     else:
         hint, hint_color = "HOLD A SIGN TO CAST", (220, 225, 235)
     hint_scale = 0.36
@@ -685,6 +694,16 @@ def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
         name_w = cv2.getTextSize(sign, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
         put_label(frame, sign, (cx + (chip_w - name_w) // 2, chip_y + 16),
                   0.36, text_color, 1)
+
+    if cooldown > 0.0:
+        # Recharge bar along the bottom edge of the panel.
+        total = max(MAGIC_CAST_COOLDOWN, 0.001)
+        fill = int((x2 - x1 - 16) * max(0.0, min(1.0, 1.0 - cooldown / total)))
+        cv2.rectangle(frame, (x1 + 8, y2 - 7), (x2 - 8, y2 - 4),
+                      (45, 40, 58), -1)
+        if fill > 0:
+            cv2.rectangle(frame, (x1 + 8, y2 - 7),
+                          (x1 + 8 + fill, y2 - 4), (90, 180, 255), -1)
 
     if flash_text and now < flash_until:
         draw_spell_flash(frame, flash_text, now, flash_until,
@@ -927,6 +946,31 @@ class CameraReader:
         self._thread.join(timeout=1.0)
 
 
+def open_virtual_camera():
+    """Open the virtual camera for video calls, or return None."""
+    if not VIRTUAL_CAMERA_ENABLED:
+        return None
+    try:
+        import pyvirtualcam
+    except ImportError:
+        print("VIRTUAL CAMERA: pyvirtualcam is not installed (optional).")
+        print("  To use it: pip install pyvirtualcam, then install OBS Studio")
+        print("  and start its Virtual Camera driver once.")
+        return None
+    try:
+        virtual_camera = pyvirtualcam.Camera(
+            WIDTH, HEIGHT, VIRTUAL_CAMERA_FPS,
+            fmt=pyvirtualcam.PixelFormat.BGR,
+        )
+    except Exception as error:
+        print("VIRTUAL CAMERA: could not start:", error)
+        print("  Check that OBS Virtual Camera is installed and not in use.")
+        return None
+    print(f"VIRTUAL CAMERA: live as '{virtual_camera.device}'.")
+    print("  Pick that camera in your video call app.")
+    return virtual_camera
+
+
 def open_camera():
     camera = cv2.VideoCapture(CAMERA_INDEX)
     if not camera.isOpened():
@@ -1027,6 +1071,7 @@ def main():
     )
 
     camera = open_camera()
+    virtual_camera = open_virtual_camera()
     cv2.namedWindow("HANDSPELL", cv2.WINDOW_NORMAL)
     # The window is larger than the 640x480 frame, so the footage is easier to see.
     cv2.resizeWindow("HANDSPELL", 1100, 825)
@@ -1073,6 +1118,7 @@ def main():
     magic_flash_duration = MAGIC_FLASH_TIME
     magic_combo_name = ""
     magic_combo_color = (255, 210, 120)
+    magic_cooldown = 0.0
 
     # Track the currently hovered target. Moving directly to another button
     # selects it immediately; returning to the same button requires leaving it.
@@ -1200,6 +1246,7 @@ def main():
                     magic_flash_text = ""
                     magic_flash_until = 0.0
                     magic_combo_name = ""
+                    magic_cooldown = 0.0
                     mode_label = (
                         "GEOMETRY" if mode == GEOMETRY
                         else "MAGIC" if mode == MAGIC
@@ -1496,6 +1543,13 @@ def main():
                                 frame, magic_origin, sign_color, magic_charge,
                                 caster.latch == magic_sign, now_fist,
                             )
+                    # One second recharge time between two spells.
+                    magic_cooldown = 0.0
+                    if not magic_signs:
+                        magic_cooldown = max(
+                            caster.cooldown_left(now_fist),
+                            combo_caster.cooldown_left(now_fist),
+                        )
                     magic_engine.render(frame, now_fist)
 
                 # ---------------- INTERFACE ----------------
@@ -1575,7 +1629,8 @@ def main():
                     draw_magic_hud(frame, magic_signs, magic_charge, now_fist,
                                    flash, magic_flash_until,
                                    magic_flash_color, magic_combo_name,
-                                   magic_combo_color, magic_flash_duration)
+                                   magic_combo_color, magic_flash_duration,
+                                   magic_cooldown)
                 for hand_data in hand_states:
                     if hand_data["index_pointing"]:
                         cv2.circle(frame, hand_data["index_tip"],
@@ -1583,6 +1638,18 @@ def main():
                                    cv2.LINE_AA)
                         cv2.circle(frame, hand_data["index_tip"], 3,
                                    (255, 255, 255), -1, cv2.LINE_AA)
+
+                # Send the finished picture to video calls when available.
+                if virtual_camera is not None:
+                    try:
+                        virtual_camera.send(frame)
+                    except Exception as error:
+                        print("VIRTUAL CAMERA stopped:", error)
+                        try:
+                            virtual_camera.close()
+                        except Exception:
+                            pass
+                        virtual_camera = None
 
                 cv2.imshow("HANDSPELL", frame)
                 key = cv2.waitKey(1) & 0xFF
@@ -1595,6 +1662,8 @@ def main():
                     clear_fists_done = 0
 
     finally:
+        if virtual_camera is not None:
+            virtual_camera.close()
         camera.release()
         cv2.destroyAllWindows()
 

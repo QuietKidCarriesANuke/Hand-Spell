@@ -75,6 +75,45 @@ def _shade_polygon(frame, points, color, alpha):
     ).astype(np.uint8)
 
 
+def _sparkle(frame, center, size, color, angle=0.0, thickness=1):
+    """Four-point star sparkle."""
+    if size < 1.0:
+        return
+    cx, cy = center
+    for cross in range(2):
+        direction = angle + cross * math.pi / 2
+        dx = math.cos(direction) * size
+        dy = math.sin(direction) * size
+        cv2.line(
+            frame,
+            (int(cx - dx), int(cy - dy)),
+            (int(cx + dx), int(cy + dy)),
+            color, thickness, cv2.LINE_AA,
+        )
+
+
+def _shade_circle(frame, center, radius, color, alpha):
+    """Translucent tinted circle (clipped to the frame)."""
+    if alpha <= 0.01 or radius <= 0:
+        return
+    height, width = frame.shape[:2]
+    cx, cy = center
+    x1, y1 = max(0, int(cx - radius)), max(0, int(cy - radius))
+    x2 = min(width, int(cx + radius) + 1)
+    y2 = min(height, int(cy + radius) + 1)
+    if x1 >= x2 or y1 >= y2:
+        return
+    mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    cv2.circle(mask, (int(cx) - x1, int(cy) - y1), int(radius), 255, -1,
+               cv2.LINE_AA)
+    blend = (mask.astype(np.float32) / 255.0)[..., None] * alpha
+    roi = frame[y1:y2, x1:x2].astype(np.float32)
+    tint = np.array(color, dtype=np.float32)
+    frame[y1:y2, x1:x2] = np.clip(
+        roi * (1.0 - blend) + tint * blend, 0, 255
+    ).astype(np.uint8)
+
+
 def _make_parts(spell, seed):
     """Random particle tables, built once when the spell is cast."""
     rng = random.Random(seed)
@@ -85,7 +124,7 @@ def _make_parts(spell, seed):
             "sparks": [
                 (rng.uniform(0.0, math.tau), rng.uniform(70.0, 190.0),
                  rng.choice((2, 3, 4)))
-                for _ in range(26)
+                for _ in range(34)
             ],
         }
     if spell == "FROST":
@@ -111,6 +150,19 @@ def _render_fireball(frame, origin, t, elapsed, seed, now, parts, anchors):
     ox, oy = origin
     heat = 1.0 - t
     burst = 190.0 * _ease_out(min(1.0, t / 0.45))
+    _shade_circle(frame, origin,
+                  int(24 + 78 * _ease_out(min(1.0, t / 0.5))),
+                  (0, 90, 255), 0.22 * heat)
+    # Small fireballs orbiting the blast.
+    for flare in range(5):
+        angle = seed * 0.9 + flare * math.tau / 5 + now * 2.4
+        reach = 24.0 + 54.0 * _ease_out(min(1.0, t / 0.55))
+        fx = int(ox + math.cos(angle) * reach)
+        fy = int(oy + math.sin(angle) * reach)
+        cv2.circle(frame, (fx, fy), int(6 * heat + 2),
+                   _fade((0, 200, 255), heat), -1, cv2.LINE_AA)
+        cv2.circle(frame, (fx, fy), int(3 * heat + 1),
+                   _fade((180, 245, 255), heat), -1, cv2.LINE_AA)
 
     # Short starburst right after the cast.
     if t < 0.3:
@@ -206,6 +258,16 @@ def _render_shield(frame, origin, t, elapsed, seed, now, parts, anchors):
         cv2.ellipse(frame, origin, arc_radius, arc * 60.0, start,
                     start + 64.0, arc_color, 2, cv2.LINE_AA)
 
+    # Rotating energy triangle and rim sparkles inside the barrier.
+    triangle = _polygon_points(origin, radius * 0.44, 3, -now * 1.6)
+    for index in range(3):
+        cv2.line(frame, triangle[index], triangle[(index + 1) % 3],
+                 _fade(light, alpha * 0.8), 2, cv2.LINE_AA)
+    for mark in range(6):
+        angle = now * 0.9 + mark * math.tau / 6
+        point = (ox + math.cos(angle) * radius,
+                 oy + math.sin(angle) * radius)
+        _sparkle(frame, point, 6 * alpha, _fade(light, alpha * 0.9), angle)
     # Bright core in the palm.
     core = int(10 * alpha)
     if core > 1:
@@ -245,8 +307,8 @@ def _render_lightning(frame, origin, t, elapsed, seed, now, parts, anchors):
     points[-1] = (ox, oy)
     _draw_bolt(frame, points, strength)
 
-    # Two small side branches.
-    for _ in range(2):
+    # Three small side branches.
+    for _ in range(3):
         index = rng.randint(2, segments - 2)
         bx, by = points[index]
         side = rng.choice((-1, 1))
@@ -258,10 +320,15 @@ def _render_lightning(frame, origin, t, elapsed, seed, now, parts, anchors):
             ))
         _draw_bolt(frame, branch, strength * 0.7, 2)
 
-    # Impact ring and star at the hand.
+    # Impact ring, glow and star at the hand.
     if strength > 0.05:
+        _shade_circle(frame, origin, int(18 + 26 * (1.0 - strength)),
+                      (255, 200, 90), 0.30 * strength)
         cv2.circle(frame, (ox, oy), int(10 + 46 * t),
                    _fade((255, 220, 140), strength * (1.0 - t)), 2,
+                   cv2.LINE_AA)
+        cv2.circle(frame, (ox, oy), int(4 + 22 * t),
+                   _fade((255, 245, 190), strength * (1.0 - t)), 1,
                    cv2.LINE_AA)
         for ray in range(8):
             angle = ray * math.tau / 8 + rng.uniform(-0.15, 0.15)
@@ -281,6 +348,7 @@ def _render_frost(frame, origin, t, elapsed, seed, now, parts, anchors):
     ice = (255, 215, 100)
     light = (255, 245, 210)
     radius = 40.0 + 42.0 * grow
+    _shade_circle(frame, origin, radius * 1.15, ice, 0.12 * fade_out)
 
     # Icy hexagon shade under the snowflake.
     hexagon = _polygon_points(origin, radius, 6, now * 0.7)
@@ -308,9 +376,19 @@ def _render_frost(frame, origin, t, elapsed, seed, now, parts, anchors):
             cv2.line(frame, fork_start, fork_end, arm_color, 2,
                      cv2.LINE_AA)
 
+    # Inner crystal snowflake spinning the other way.
+    inner_r = radius * 0.45
+    for arm in range(6):
+        angle = -now * 1.3 + arm * math.tau / 6
+        end = (int(ox + math.cos(angle) * inner_r),
+               int(oy + math.sin(angle) * inner_r))
+        cv2.line(frame, (ox, oy), end, _fade(ice, fade_out * 0.8), 2,
+                 cv2.LINE_AA)
     ring_radius = int(18 + 82 * _ease_out(t))
     cv2.circle(frame, origin, ring_radius, _fade(ice, fade_out * 0.8),
                2, cv2.LINE_AA)
+    cv2.circle(frame, origin, int(ring_radius * 0.72),
+               _fade(light, fade_out * 0.5), 1, cv2.LINE_AA)
 
     # Drifting, twinkling snow specks.
     for angle, speed, size, phase in parts["specks"]:
@@ -345,6 +423,15 @@ def _render_arcane_orb(frame, origin, t, elapsed, seed, now, parts, anchors):
                        _fade(base, fade_out * (0.4 + 0.6 * ratio)),
                        -1, cv2.LINE_AA)
 
+    # Soft violet halo and a rune ring of orbiting sparkles.
+    _shade_circle(frame, origin, 30 + 46 * grow, (190, 70, 210),
+                  0.22 * fade_out)
+    for rune in range(8):
+        angle = now * 2.0 + rune * math.tau / 8
+        point = (ox + math.cos(angle) * (34 + 26 * grow),
+                 oy + math.sin(angle) * (34 + 26 * grow) * 0.9)
+        _sparkle(frame, point, 6 * grow * fade_out,
+                 _fade(pink, fade_out * 0.9), angle)
     pulse = 0.85 + 0.15 * math.sin(now * 14.0)
     core = int((14 + 8 * grow) * pulse)
     cv2.circle(frame, origin, core + 7, _fade((180, 60, 190),

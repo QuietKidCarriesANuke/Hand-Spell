@@ -16,6 +16,7 @@ class DrawingEngine:
         self.color = (255, 220, 40)
         self.base_width = 5
         self.eraser = False
+        self._eraser_lock_until = 0.0
         # Box (x1, y1, x2, y2) around the paint. None means the canvas is empty.
         # After an erase the box can be too large until render() reshapes it.
         self.bounds = None
@@ -176,4 +177,149 @@ class DrawingEngine:
         region = frame[y1:y2, x1:x2].astype(np.float32)
         result = region * (1.0 - alpha) + overlay * alpha
         frame[y1:y2, x1:x2] = np.clip(result, 0, 255).astype(np.uint8)
+        return frame
+
+
+class BlurLayer:
+    """Persistent blur mask for ERASER mode.
+
+    The peace sign paints on this mask. Every frame the masked area of the
+    camera picture is blurred, so the blur stays until it is cleared.
+    """
+
+    def __init__(self, width=640, height=480):
+        self.width = int(width)
+        self.height = int(height)
+        self.mask = np.zeros((self.height, self.width), dtype=np.uint8)
+        self.previous_point = None
+        # Box (x1, y1, x2, y2) around the mask. None means no blur.
+        self.bounds = None
+        self.bounds_need_refresh = False
+        self.undo_stack = []
+        self.redo_stack = []
+        self._stroke_open = False
+
+    def _add_to_bounds(self, start, end, radius):
+        pad = int(radius) + 2
+        x1 = int(min(start[0], end[0])) - pad
+        y1 = int(min(start[1], end[1])) - pad
+        x2 = int(max(start[0], end[0])) + pad
+        y2 = int(max(start[1], end[1])) + pad
+        if self.bounds is None:
+            self.bounds = (x1, y1, x2, y2)
+        else:
+            bx1, by1, bx2, by2 = self.bounds
+            self.bounds = (min(bx1, x1), min(by1, y1), max(bx2, x2), max(by2, y2))
+
+    def _push_undo(self):
+        self.undo_stack.append(self.mask.copy())
+        if len(self.undo_stack) > HISTORY_LIMIT:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def begin_stroke(self):
+        if self._stroke_open:
+            return
+        self._push_undo()
+        self._stroke_open = True
+
+    def blur_at(self, point, radius):
+        """Add a round blur spot. Spots made in one stroke are joined."""
+        point = (int(point[0]), int(point[1]))
+        radius = max(1, int(radius))
+        self.begin_stroke()
+        if self.previous_point is None:
+            self._add_to_bounds(point, point, radius)
+            cv2.circle(self.mask, point, radius, 255, -1, cv2.LINE_AA)
+        else:
+            self._add_to_bounds(self.previous_point, point, radius)
+            cv2.line(self.mask, self.previous_point, point, 255,
+                     radius * 2, cv2.LINE_AA)
+        self.previous_point = point
+
+    def stop_drawing(self):
+        self.previous_point = None
+        self._stroke_open = False
+
+    def _fit(self, mask):
+        if mask.shape[:2] != (self.height, self.width):
+            mask = cv2.resize(mask, (self.width, self.height),
+                              interpolation=cv2.INTER_NEAREST)
+        return mask
+
+    def undo(self):
+        self.stop_drawing()
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self.mask.copy())
+        self.mask = self._fit(self.undo_stack.pop())
+        self.bounds_need_refresh = True
+        return True
+
+    def redo(self):
+        self.stop_drawing()
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self.mask.copy())
+        if len(self.undo_stack) > HISTORY_LIMIT:
+            self.undo_stack.pop(0)
+        self.mask = self._fit(self.redo_stack.pop())
+        self.bounds_need_refresh = True
+        return True
+
+    def clear(self):
+        if self.bounds_need_refresh:
+            self._refresh_bounds()
+        if self.bounds is not None:
+            self._push_undo()
+        self.mask[:] = 0
+        self.previous_point = None
+        self._stroke_open = False
+        self.bounds = None
+        self.bounds_need_refresh = False
+
+    def _refresh_bounds(self):
+        self.bounds_need_refresh = False
+        points = cv2.findNonZero(self.mask)
+        if points is None:
+            self.bounds = None
+            return
+        x, y, w, h = cv2.boundingRect(points)
+        self.bounds = (x, y, x + w, y + h)
+
+    def render(self, frame, sigma=11.0):
+        """Blur the picture only inside the painted mask."""
+        if frame.shape[:2] != (self.height, self.width):
+            self.height, self.width = frame.shape[:2]
+            self.mask = cv2.resize(self.mask, (self.width, self.height),
+                                   interpolation=cv2.INTER_NEAREST)
+            self.bounds_need_refresh = True
+        if self.bounds_need_refresh:
+            self._refresh_bounds()
+        if self.bounds is None:
+            return frame
+        x1 = max(0, self.bounds[0])
+        y1 = max(0, self.bounds[1])
+        x2 = min(self.width, self.bounds[2])
+        y2 = min(self.height, self.bounds[3])
+        if x1 >= x2 or y1 >= y2:
+            return frame
+
+        # Blur a padded box so the edge of the box adds no dark seam.
+        # The box is blurred at 1/4 size, which is fast and looks the same.
+        pad = int(sigma * 3)
+        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+        px2, py2 = min(self.width, x2 + pad), min(self.height, y2 + pad)
+        region = frame[py1:py2, px1:px2]
+        h, w = region.shape[:2]
+        small = cv2.resize(region, (max(1, w // 4), max(1, h // 4)),
+                           interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), sigma / 4.0)
+        blurred = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+        alpha = (self.mask[y1:y2, x1:x2].astype(np.float32) / 255.0)[..., None]
+        smooth = blurred[y1 - py1:y2 - py1, x1 - px1:x2 - px1].astype(np.float32)
+        area = frame[y1:y2, x1:x2].astype(np.float32)
+        frame[y1:y2, x1:x2] = np.clip(
+            area * (1.0 - alpha) + smooth * alpha, 0, 255
+        ).astype(np.uint8)
         return frame

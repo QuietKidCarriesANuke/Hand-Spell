@@ -13,6 +13,7 @@ SPELL_DURATIONS = {
     "LIGHTNING": 0.5,
     "FROST": 1.4,
     "ARCANE ORB": 1.2,
+    "SPARK RING": 1.2,
     # Two-hand combo spells (renderers live in combo.py).
     "INFERNO WAVE": 1.9,
     "PLASMA STORM": 1.7,
@@ -51,6 +52,22 @@ def _polygon_points(center, radius, sides, rotation):
     ]
 
 
+def _blend_tint(frame, x1, y1, mask, color, alpha):
+    """Mix a color into the frame at (x1, y1) using a 0..255 mask."""
+    height, width = frame.shape[:2]
+    y2 = min(height, y1 + mask.shape[0])
+    x2 = min(width, x1 + mask.shape[1])
+    if x1 >= x2 or y1 >= y2:
+        return
+    mask = mask[:y2 - y1, :x2 - x1]
+    blend = (mask.astype(np.float32) / 255.0)[..., None] * alpha
+    roi = frame[y1:y2, x1:x2].astype(np.float32)
+    tint = np.array(color, dtype=np.float32)
+    frame[y1:y2, x1:x2] = np.clip(
+        roi * (1.0 - blend) + tint * blend, 0, 255
+    ).astype(np.uint8)
+
+
 def _shade_polygon(frame, points, color, alpha):
     """Translucent tinted fill inside a polygon (clipped to the frame)."""
     if alpha <= 0.01 or len(points) < 3:
@@ -67,12 +84,7 @@ def _shade_polygon(frame, points, color, alpha):
         [[p[0] - x1, p[1] - y1] for p in points], dtype=np.int32
     )
     cv2.fillPoly(mask, [shifted], 255, cv2.LINE_AA)
-    blend = (mask.astype(np.float32) / 255.0)[..., None] * alpha
-    roi = frame[y1:y2, x1:x2].astype(np.float32)
-    tint = np.array(color, dtype=np.float32)
-    frame[y1:y2, x1:x2] = np.clip(
-        roi * (1.0 - blend) + tint * blend, 0, 255
-    ).astype(np.uint8)
+    _blend_tint(frame, x1, y1, mask, color, alpha)
 
 
 def _sparkle(frame, center, size, color, angle=0.0, thickness=1):
@@ -106,12 +118,7 @@ def _shade_circle(frame, center, radius, color, alpha):
     mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
     cv2.circle(mask, (int(cx) - x1, int(cy) - y1), int(radius), 255, -1,
                cv2.LINE_AA)
-    blend = (mask.astype(np.float32) / 255.0)[..., None] * alpha
-    roi = frame[y1:y2, x1:x2].astype(np.float32)
-    tint = np.array(color, dtype=np.float32)
-    frame[y1:y2, x1:x2] = np.clip(
-        roi * (1.0 - blend) + tint * blend, 0, 255
-    ).astype(np.uint8)
+    _blend_tint(frame, x1, y1, mask, color, alpha)
 
 
 def _make_parts(spell, seed):
@@ -141,6 +148,13 @@ def _make_parts(spell, seed):
                 (rng.uniform(0.0, math.tau), rng.uniform(34.0, 70.0),
                  rng.uniform(3.0, 6.0))
                 for _ in range(6)
+            ],
+        }
+    if spell == "SPARK RING":
+        return {
+            "sparks": [
+                (rng.uniform(0.0, math.tau), rng.choice((2, 3)))
+                for _ in range(40)
             ],
         }
     return {}
@@ -462,12 +476,26 @@ def _render_arcane_orb(frame, origin, t, elapsed, seed, now, parts, anchors):
                      cv2.LINE_AA)
 
 
+def _render_spark_ring(frame, origin, t, elapsed, seed, now, parts, anchors):
+    ox, oy = origin
+    heat = 1.0 if t < 0.6 else max(0.0, (1.0 - t) / 0.4)
+    radius = 30.0 + 90.0 * (1.0 - (1.0 - min(1.0, t / 0.4)) ** 2)
+    ring_color = (120, 220, 255)
+    for angle, size in parts["sparks"]:
+        x = int(ox + math.cos(angle + now * 2.0) * radius)
+        y = int(oy + math.sin(angle + now * 2.0) * radius)
+        cv2.circle(frame, (x, y), size, _fade(ring_color, heat), -1, cv2.LINE_AA)
+    cv2.circle(frame, origin, int(radius), _fade(ring_color, heat * 0.6),
+               2, cv2.LINE_AA)
+
+
 _RENDERERS = {
     "FIREBALL": _render_fireball,
     "SHIELD": _render_shield,
     "LIGHTNING": _render_lightning,
     "FROST": _render_frost,
     "ARCANE ORB": _render_arcane_orb,
+    "SPARK RING": _render_spark_ring,
 }
 
 
@@ -510,6 +538,36 @@ class MagicEngine:
                 effect["seed"], now, effect["parts"], effect["anchors"],
             )
         self.effects = alive
+
+
+def draw_fingertip_sparkles(frame, tips, now, color=(0, 255, 255)):
+    """Yellow sparks pouring from the fingertips and falling off the bottom."""
+    gravity = 580.0
+    frame_h = frame.shape[0]
+    for tx, ty in tips:
+        # Bright yellow spark burst, lots of them, few fade.
+        for i in range(90):
+            life = 2.4
+            age = (now * 1.7 + i * 0.025) % life
+            # Only a few fade early: lots stay until they fall away.
+            early_fade = 0.0
+            if i % 13 == 0:
+                early_fade = 0.5
+            fade = max(0.0, 1.0 - (age / life) - early_fade)
+            if fade <= 0.0:
+                continue
+            angle = i * 0.29 + (tx + ty) * 0.001
+            speed = 60.0 + (i % 8) * 16.0
+            vx = math.cos(angle) * speed
+            vy = math.sin(angle) * speed - 28.0
+            x = int(tx + vx * age)
+            y = int(ty + vy * age + 0.5 * gravity * age * age)
+            size = max(1, int(3 * fade))
+            c = (0, 255, 255) if i % 3 != 0 else (255, 255, 120)
+            cv2.circle(frame, (x, y), size, c, -1, cv2.LINE_AA)
+            # Once a spark passes the bottom, it keeps falling off screen.
+            if y > frame_h + 20:
+                continue
 
 
 # combo.py registers its renderers and particle builders into the tables above.

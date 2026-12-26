@@ -1,5 +1,7 @@
 import cv2
 import numpy as np
+import random
+import time
 
 # How many undo steps to keep. Each step holds one canvas copy (about 1.2 MB).
 HISTORY_LIMIT = 25
@@ -198,6 +200,10 @@ class BlurLayer:
         self.undo_stack = []
         self.redo_stack = []
         self._stroke_open = False
+        # Lightweight animated smoke puffs for the ERASER-mode brush.
+        self.mist_particles = []
+        self._mist_rng = random.Random(48271)
+        self._last_mist_spawn = 0.0
 
     def _add_to_bounds(self, start, end, radius):
         pad = int(radius) + 2
@@ -236,6 +242,21 @@ class BlurLayer:
             cv2.line(self.mask, self.previous_point, point, 255,
                      radius * 2, cv2.LINE_AA)
         self.previous_point = point
+        now = time.perf_counter()
+        if now - self._last_mist_spawn >= 0.035:
+            self._last_mist_spawn = now
+            # Three overlapping puffs create a soft, billowing smoke trail.
+            for _ in range(3):
+                self.mist_particles.append([
+                    float(point[0] + self._mist_rng.uniform(-8, 8)),
+                    float(point[1] + self._mist_rng.uniform(-7, 7)),
+                    self._mist_rng.uniform(-13.0, 13.0),
+                    self._mist_rng.uniform(-28.0, -9.0),
+                    self._mist_rng.uniform(22.0, 40.0),
+                    self._mist_rng.uniform(0.0, 0.22),
+                    self._mist_rng.uniform(0.85, 1.45),
+                    self._mist_rng.uniform(0.38, 0.58),
+                ])
 
     def stop_drawing(self):
         self.previous_point = None
@@ -277,6 +298,7 @@ class BlurLayer:
         self._stroke_open = False
         self.bounds = None
         self.bounds_need_refresh = False
+        self.mist_particles.clear()
 
     def _refresh_bounds(self):
         self.bounds_need_refresh = False
@@ -322,4 +344,48 @@ class BlurLayer:
         frame[y1:y2, x1:x2] = np.clip(
             area * (1.0 - alpha) + smooth * alpha, 0, 255
         ).astype(np.uint8)
+
+        # Render soft grey-white mist over the painted blur trail. Work at
+        # quarter resolution to keep this effect inexpensive on integrated GPUs.
+        if self.mist_particles:
+            now = time.perf_counter()
+            scale = 4
+            sw, sh = max(1, self.width // scale), max(1, self.height // scale)
+            smoke = np.zeros((sh, sw, 3), dtype=np.uint8)
+            smoke_alpha = np.zeros((sh, sw), dtype=np.uint8)
+            alive = []
+            for particle in self.mist_particles:
+                px, py, vx, vy, radius, age, life, strength = particle
+                dt = 1.0 / 30.0
+                age += dt
+                if age >= life:
+                    continue
+                vx = vx * 0.985 + self._mist_rng.uniform(-1.5, 1.5)
+                vy = vy * 0.985 - 0.35
+                px += vx * dt
+                py += vy * dt
+                radius += 8.5 * dt
+                fade = max(0.0, 1.0 - age / life)
+                a = int(255 * strength * fade * 0.72)
+                cx, cy = int(px / scale), int(py / scale)
+                rr = max(2, int(radius / scale))
+                if -rr < cx < sw + rr and -rr < cy < sh + rr:
+                    tint = (int(174 + 34 * fade), int(183 + 34 * fade),
+                            int(190 + 34 * fade))
+                    cv2.circle(smoke, (cx, cy), rr, tint, -1, cv2.LINE_AA)
+                    cv2.circle(smoke_alpha, (cx, cy), rr, a, -1, cv2.LINE_AA)
+                alive.append([px, py, vx, vy, radius, age, life, strength])
+            self.mist_particles = alive[-150:]
+            if alive:
+                smoke = cv2.GaussianBlur(smoke, (0, 0), 3.0)
+                smoke_alpha = cv2.GaussianBlur(smoke_alpha, (0, 0), 2.6)
+                smoke = cv2.resize(smoke, (self.width, self.height),
+                                   interpolation=cv2.INTER_LINEAR)
+                smoke_alpha = cv2.resize(smoke_alpha, (self.width, self.height),
+                                          interpolation=cv2.INTER_LINEAR)
+                blend = (smoke_alpha.astype(np.float32) / 255.0 * 0.78)[..., None]
+                frame[:] = np.clip(
+                    frame.astype(np.float32) * (1.0 - blend)
+                    + smoke.astype(np.float32) * blend, 0, 255
+                ).astype(np.uint8)
         return frame

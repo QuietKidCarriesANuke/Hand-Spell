@@ -9,7 +9,7 @@ import mediapipe as mp
 import numpy as np
 
 from drawing import BlurLayer, DrawingEngine
-from magic import MagicEngine, draw_fingertip_sparkles
+from magic_fx import MagicEffects
 from particles import ParticleField
 
 
@@ -113,12 +113,7 @@ mode = FREE_DRAW
 
 # Magic mode: hold a hand sign to cast its spell.
 MAGIC_SIGNS = [
-    ("FIST", "FIREBALL", (0, 80, 255)),
-    ("PALM", "SHIELD", (110, 255, 170)),
-    ("PEACE", "LIGHTNING", (255, 240, 110)),
-    ("HORNS", "FROST", (255, 215, 90)),
     ("CROSS", "DOMAIN EXPANSION: INFINITE VOID", (70, 60, 255)),
-    ("PINCH", "ARCANE ORB", (255, 120, 235)),
 ]
 MAGIC_SIGN_HOLD = 0.22       # seconds a sign must stay up to cast
 MAGIC_SIGN_GRACE = 0.15      # short sign dropout that keeps the charge
@@ -129,19 +124,7 @@ MAGIC_RING_RADIUS = 34
 # Two hands with two different signs cast one stronger combo spell.
 MAGIC_COMBO_HOLD = 0.30
 COMBO_FLASH_TIME = 1.4
-COMBO_SPELLS = {
-    "FIST+PALM": ("INFERNO WAVE", (0, 115, 255)),
-    "FIST+PEACE": ("PLASMA STORM", (70, 190, 255)),
-    "FIST+HORNS": ("METEOR SHOWER", (0, 175, 255)),
-    "FIST+PINCH": ("SUPERNOVA", (130, 225, 255)),
-    "HORNS+PALM": ("GLACIER AEGIS", (255, 225, 140)),
-    "HORNS+PEACE": ("BLIZZARD STRIKE", (255, 240, 170)),
-    "HORNS+PINCH": ("FROZEN SINGULARITY", (255, 205, 130)),
-    "PALM+PEACE": ("TESLA DOME", (255, 235, 90)),
-    "PALM+PINCH": ("ASTRAL GATE", (255, 130, 240)),
-    "PEACE+PINCH": ("STARFALL", (255, 185, 250)),
-    "CROSS+PEACE": ("LIMITLESS", (120, 90, 255)),
-}
+COMBO_SPELLS = {}
 
 drawing = DrawingEngine(WIDTH, HEIGHT)
 blur_layer = BlurLayer(WIDTH, HEIGHT)
@@ -680,12 +663,13 @@ def draw_geometry_hud(frame, geometry_level, pending, now, flash_text, flash_unt
 
 def draw_spell_flash(frame, text, now, until, duration, color, y=GEO_FLASH_Y):
     """Big centered text with two expanding rings, used for mode messages."""
-    progress = 1.0 - (until - now) / duration
+    duration = max(float(duration), 0.001)
+    progress = max(0.0, min(1.0, 1.0 - (until - now) / duration))
     remaining = 1.0 - progress
     ring_color = _fade_color(color, remaining)
     center = (frame.shape[1] // 2, y - 12)
     for ring in range(2):
-        radius = int(24 + (progress + ring * 0.25) * 90)
+        radius = max(0, int(24 + (progress + ring * 0.25) * 90))
         cv2.circle(frame, center, radius, ring_color, 2, cv2.LINE_AA)
     pulse = 1.0 if int(now * 10) % 2 == 0 else 0.8
     text_color = _fade_color(color, pulse + 0.2)
@@ -756,7 +740,7 @@ def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
     cv2.rectangle(frame, (x1, y1), (x2, y2), (120, 70, 140), 1)
     draw_corner_marks(frame, (x1, y1), (x2, y2), (235, 120, 255))
 
-    title = "MAGIC SIGNS"
+    title = "INFINITE VOID"
     put_label(frame, title, (x1 + 10, y1 + 19), 0.36, (235, 160, 255), 1)
     title_w = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0][0]
     if combo_name:
@@ -766,7 +750,7 @@ def draw_magic_hud(frame, active_signs, charge, now, flash_text, flash_until,
     elif cooldown > 0.0:
         hint, hint_color = "RECHARGING", (90, 180, 255)
     else:
-        hint, hint_color = "HOLD A SIGN TO CAST", (220, 225, 235)
+        hint, hint_color = "HOLD CROSS: INDEX + MIDDLE TOUCHING", (220, 225, 235)
     put_panel_hint(frame, hint, x1 + 20 + title_w, x2 - 10, y1 + 19, hint_color)
 
     chip_w, chip_h, gap = 50, 24, 6
@@ -1454,9 +1438,9 @@ def main():
     print("GEOMETRY: Open fingers = styled boxes, linked finger to finger.")
     print("GEOMETRY: Make a fist twice to add a finger. One thumb+index pinch changes that box style.")
     print("GEOMETRY: One index+middle touch changes the index-middle box style.")
-    print("MAGIC: Move a peace sign in a circle to cast a spark ring.")
+    print("MAGIC: Hold the original CROSS sign (index + middle fingertips touching) for Infinite Void.")
     print("MAGIC: Press M to mirror the video.")
-    print("ERASER: Show a peace sign to blur the picture under your hand.")
+    print("ERASER: Show a PEACE sign (index + middle separated) to paint smoky blur mist.")
     print("PARTICLES: Move a hand to swirl the dots. Smaller hand = stronger pull. Pinch and drag bends them like cloth.")
     print("BOTH FISTS: Switch modes (Free Draw, Geometry, Magic, Eraser, Particles) | C: Clear | Q: Quit")
 
@@ -1490,11 +1474,7 @@ def main():
     last_particle_time = 0.0
     particle_fist = None
     # Magic mode: single signs, two-hand combos and active spell effects.
-    magic_engine = MagicEngine()
-    caster = SpellCaster()
-    combo_caster = SpellCaster(
-        MAGIC_COMBO_HOLD, MAGIC_CAST_COOLDOWN, combo_spell_lookup
-    )
+    magic_fx = MagicEffects(WIDTH, HEIGHT)
     magic_signs = ()
     magic_origin = None
     magic_anchors = None
@@ -1647,9 +1627,7 @@ def main():
                     particle_fist = None
                     smoother.clear()
                     fist_tracker.reset()
-                    magic_engine.reset()
-                    caster.reset()
-                    combo_caster.reset()
+                    magic_fx.reset()
                     magic_signs = ()
                     magic_origin = None
                     magic_anchors = None
@@ -2166,32 +2144,39 @@ def main():
 
                 # ---------------- MAGIC MODE ----------------
                 elif mode == MAGIC:
-                    tags = mode_tag(now_fist, "MAGIC", (255, 210, 120))
-                    circle_age, circles = magic_circle_state(tags, last_circle_age)
-                    tips = []
-                    tip_ages = []
+                    # Infinite Void is the ONLY active spell. Keep the original
+                    # CROSS gesture: index + middle fingertips touching.
+                    cross_active = False
+                    active_signs = []
                     for hand_slot, hand_data in enumerate(hand_states):
                         hand = hand_data["landmarks"]
                         draw_finger_skeleton(frame, hand)
                         fingers = hand_data["fingers"]
-                        is_peace = (fingers.get("index") and fingers.get("middle")
-                                    and not fingers.get("ring")
-                                    and not fingers.get("pinky"))
-                        if not is_peace:
-                            continue
-                        if circle_age is None:
-                            circle_age = 0.0
-                        for fid in (8, 12):
-                            tips.append((int(hand[fid].x * width),
-                                         int(hand[fid].y * height)))
-                            tip_ages.append(circle_age)
-                    draw_fingertip_sparkles(frame, tips, now_fist, tip_ages, circle_age, circles)
-                    last_circle_age = circle_age if circle_age is not None else 0.0
-                    last_tip_ages = tip_ages[:]
+                        two_fingers = (
+                            fingers.get("index", False)
+                            and fingers.get("middle", False)
+                            and not fingers.get("ring", False)
+                            and not fingers.get("pinky", False)
+                        )
+                        if two_fingers and hand_data.get("index_middle_touch", False):
+                            cross_active = True
+                            active_signs.append("CROSS")
 
-
-                    magic_engine.render(frame, now_fist)
-
+                    magic_fx.update(frame, [], cross_active, now_fist)
+                    charge = 0.0
+                    if cross_active and magic_fx.domain_hold_since is not None:
+                        charge = max(0.0, min(
+                            1.0,
+                            (now_fist - magic_fx.domain_hold_since)
+                            / max(magic_fx.DOMAIN_HOLD_SECONDS, 0.001),
+                        ))
+                    draw_magic_hud(
+                        frame, active_signs, charge, now_fist,
+                        "DOMAIN EXPANSION: INFINITE VOID" if cross_active and charge >= 1.0 else "",
+                        now_fist + 0.65 if cross_active and charge >= 1.0 else 0.0,
+                        (220, 210, 255), "", (255, 210, 120),
+                        MAGIC_FLASH_TIME, 0.0,
+                    )
                 # ---------------- ERASER MODE ----------------
                 elif mode == ERASER:
                     blur_active = False
